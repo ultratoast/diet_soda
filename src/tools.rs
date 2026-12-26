@@ -3526,7 +3526,7 @@ fn command_read_status_in(
                 // forms such as `aws eks get-token`) asks or denies. Only a
                 // normalized path qualifies, so a PATH-shadowed or
                 // `./target/debug/...` binary cannot claim the whitelist.
-                !read_only && !(can_edit && dev_workflow_is_safe(command, args))
+                !(read_only || can_edit && dev_workflow_is_safe(command, args))
             } else {
                 // Testing/compilation/package-management forms run unprompted
                 // for edit-capable scopes. They execute repo/registry-controlled
