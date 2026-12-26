@@ -1,6 +1,14 @@
 name: Rust
 
-on: [push, pull_request]
+# Feature branches are covered by the pull_request event; matching pushes too
+# would run the whole matrix twice per commit. That duplication also makes two
+# macOS jobs compete for a single runner, and the loser is cancelled - leaving a
+# cancelled `macos-network-sandbox` check on every commit.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
 
 permissions:
   contents: read
