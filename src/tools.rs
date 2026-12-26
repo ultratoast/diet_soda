@@ -12771,6 +12771,31 @@ mod tests {
                 "{dir:?} must never be a write root: {write_roots:?}"
             );
         }
+
+        // /tmp and /dev are roots in BOTH arms; the maintainer requires that
+        // /tmp stays writable, so pin both here where a future cleanup cannot
+        // silently drop them from the write arm.
+        for dir in ["/tmp", "/dev"] {
+            let dir = std::fs::canonicalize(dir).unwrap();
+            assert!(
+                read_roots.contains(&dir),
+                "{dir:?} missing from read roots: {read_roots:?}"
+            );
+            assert!(
+                write_roots.contains(&dir),
+                "{dir:?} must be a write root: {write_roots:?}"
+            );
+        }
+
+        // Behaviour, not just membership: a real target under /tmp must be
+        // accepted by the write-target helper that write_file uses.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        let target = tmp.join(format!("diet_soda_access_roots_{}.txt", std::process::id()));
+        assert_eq!(
+            write_target_path(&config, target.to_str().unwrap()).unwrap(),
+            target,
+            "write_target_path must accept targets under /tmp"
+        );
     }
 
     #[test]
