@@ -132,7 +132,7 @@ fn clear_reasoning(message: &mut Message) -> bool {
 /// `collapsed == 0` and leaves the estimate unchanged.
 pub fn trim(
     system: &str,
-    messages: &mut Vec<Message>,
+    messages: &mut [Message],
     tools_bytes: usize,
     budget_bytes: usize,
     bytes_per_token: f64,

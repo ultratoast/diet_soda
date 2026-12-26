@@ -130,13 +130,11 @@ fn contains_lone_pipe(program: &str) -> bool {
 /// whose text after a `print`/`printf` keyword holds a redirecting `>` writes
 /// a file. Comparisons before the keyword (`$3 > 100 {print $1}`) do not.
 fn has_output_redirect(program: &str) -> bool {
-    program
-        .split(|c| c == ';' || c == '\n' || c == '{' || c == '}')
-        .any(|statement| {
-            statement
-                .find("print")
-                .is_some_and(|keyword| redirect_gt(&statement[keyword + "print".len()..]))
-        })
+    program.split([';', '\n', '{', '}']).any(|statement| {
+        statement
+            .find("print")
+            .is_some_and(|keyword| redirect_gt(&statement[keyword + "print".len()..]))
+    })
 }
 
 /// A `>` that is not part of `>=`, `->`, or `>>=`.

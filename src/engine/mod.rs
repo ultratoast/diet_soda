@@ -126,6 +126,10 @@ pub(super) fn sanitize_activity_title(prefix: &str, body: &str) -> String {
     out
 }
 
+/// Per-(provider, model) discovered limits cache shared across turns.
+type DiscoveryCache =
+    Arc<Mutex<HashMap<(String, String), Option<crate::config::DiscoveredLimits>>>>;
+
 /// Cheap clones share services, not conversations. A child owns its history.
 #[derive(Clone)]
 pub struct Engine {
@@ -148,8 +152,7 @@ pub struct Engine {
     /// lineage. A missing key means the model has not been looked up yet;
     /// `list_models` stores `Some(limits)` for every catalog entry (limits may
     /// themselves be `None` when the catalog advertises none).
-    discovered_limits:
-        Arc<Mutex<HashMap<(String, String), Option<crate::config::DiscoveredLimits>>>>,
+    discovered_limits: DiscoveryCache,
 }
 
 struct SessionGrants {

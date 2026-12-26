@@ -45,8 +45,8 @@ a unique `name`:
     {"name":"fast","provider":"openrouter","model":"openai/gpt-4.1-mini","max_tokens":4096}
   ],
   "agents": [
-    {"name":"plan","model":"openrouter:anthropic/claude-haiku-latest","can_edit":false,"prompt":"./prompts/plan.md"},
-    {"name":"chat","default":true,"model":"openrouter:anthropic/claude-haiku-latest","prompt":"./prompts/chat.md","can_edit":false},
+    {"name":"plan","model":"openrouter:~anthropic/claude-haiku-latest","can_edit":false,"prompt":"./prompts/plan.md"},
+    {"name":"make","default":true,"model":"openrouter:~deepseek/deepseek-flash-latest","prompt":"./prompts/make.md","can_edit":true},
   ],
   "tools": [
     {"name":"run_tests","type":"command","description":"Run tests.","command":"cargo","args":["test","--locked"],"hitl":true,"destructive":false,"network_access":false}

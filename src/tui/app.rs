@@ -1728,12 +1728,10 @@ impl App {
             // single-line draft, or the first/last line) so recall stays
             // reachable without pressing Home first.
             KeyCode::Up => {
-                if self.input.cursor == 0 || !self.input.up() {
-                    if self.history_index > 0 {
-                        self.history_index -= 1;
-                        self.input
-                            .set(self.input_history[self.history_index].clone());
-                    }
+                if (self.input.cursor == 0 || !self.input.up()) && self.history_index > 0 {
+                    self.history_index -= 1;
+                    self.input
+                        .set(self.input_history[self.history_index].clone());
                 }
             }
             KeyCode::Down => {
