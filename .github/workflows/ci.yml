@@ -45,7 +45,12 @@ jobs:
 
 
   macos-network-sandbox:
-    runs-on: macos-14
+    # GitHub retired the macOS 14 runner image on 2026-11-02; jobs labelled
+    # `macos-14` are no longer assigned a runner and are cancelled within a
+    # second with zero steps. See
+    # https://github.blog/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/
+    # Do not lower this back to macos-14.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
