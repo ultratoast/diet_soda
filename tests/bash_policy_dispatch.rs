@@ -1881,6 +1881,9 @@ async fn python_and_cargo_query_forms_actually_execute() {
 // `/usr/bin/env` in argv used to trip the outside-path scan; these assertions also pin that banner regression.
 #[tokio::test]
 async fn duplicated_env_launcher_is_grouped_before_policy_evaluation() {
+    // A duplicated `env` launcher is collapsed onto the real command before
+    // policy evaluation, so it never becomes a smuggling route: the subject is
+    // judged exactly as a bare invocation of it would be.
     let (normalized, normalized_content) = contract_case(
         "/usr/bin/env",
         &["/usr/bin/env", "sed", "-n", "1,2p", "f.txt"],
@@ -1914,47 +1917,88 @@ async fn duplicated_env_launcher_is_grouped_before_policy_evaluation() {
         "tool result must not contain launcher/path false positives: {normalized_content}"
     );
 
-    let (script_driven, _) = contract_case(
+    // The `script-driven` / `wrapper-launcher` prompts are gone for editable
+    // agents: once the duplicated launcher collapses (or carries only a
+    // variable assignment, which leaves it wrapped), the subject runs like a
+    // bare invocation. `fail_if_approval` panics on any prompt, and the
+    // command itself is allowed to fail to spawn — only the gate is asserted.
+    for (label, command, subject_args) in [
+        (
+            "ruby -e inline code",
+            "/usr/bin/env",
+            &["/usr/bin/env", "ruby", "-e", "print 1"][..],
+        ),
+        (
+            "python -c behind an env assignment",
+            "env",
+            &["env", "FOO=1", "python3", "-c", "print(1)"][..],
+        ),
+    ] {
+        let (outcome, content) =
+            contract_case(command, subject_args, true, &[], fail_if_approval).await;
+        assert_eq!(
+            outcome.approvals, 0,
+            "{label} must run without prompting: {content}"
+        );
+    }
+
+    // A subject the policy gates stays gated through the duplicated launcher:
+    // `git push` still asks, and the matched rule is named in the approval.
+    let (asked, _) = contract_case(
         "/usr/bin/env",
-        &["/usr/bin/env", "ruby", "-e", "print 1"],
+        &["/usr/bin/env", "git", "push"],
         true,
         &[],
         |_| Decision::Reject,
     )
     .await;
-    assert_eq!(script_driven.approvals, 1, "ruby -e must remain gated");
+    assert_eq!(asked.approvals, 1, "wrapped `git push` must still ask");
     assert!(
-        !script_driven.details[0].contains("hides the real command"),
-        "approval should be for script-driven execution, not a hidden command: {}",
-        script_driven.details[0]
-    );
-    assert!(
-        script_driven.details[0].contains("script-driven"),
-        "approval should carry the script-driven justification: {}",
-        script_driven.details[0]
-    );
-    assert!(
-        !script_driven.details[0].contains("outside the configured workspace"),
-        "approval must not contain the outside-workspace banner: {}",
-        script_driven.details[0]
+        asked.details[0].contains("rule \"git push*\" requires approval"),
+        "approval must name the matched rule: {}",
+        asked.details[0]
     );
 
-    let (assigned_env, _) = contract_case(
+    // Hard denies survive the launcher: the legacy blacklists scan the
+    // collapsed subject, not the launcher name.
+    for (label, subject_args) in [
+        ("rm -rf x", &["/usr/bin/env", "rm", "-rf", "x"][..]),
+        ("dd if=x", &["/usr/bin/env", "dd", "if=x"][..]),
+    ] {
+        let (outcome, content) =
+            contract_case("/usr/bin/env", subject_args, true, &[], fail_if_approval).await;
+        assert_eq!(
+            outcome.approvals, 0,
+            "{label} must be denied without prompting: {content}"
+        );
+        assert_eq!(
+            tool_end_status(&outcome),
+            Some(ActivityStatus::Error),
+            "{label} must fail as a tool error: {content}"
+        );
+        assert!(
+            content.contains("Blocked by"),
+            "{label} must name the blocking policy: {content}"
+        );
+    }
+
+    // Benign control: a duplicated launcher alone gates nothing.
+    let (plain, plain_content) = contract_case(
         "/usr/bin/env",
-        &["/usr/bin/env", "FOO=1", "python3", "-c", "print(1)"],
+        &["/usr/bin/env", "ls"],
         true,
         &[],
-        |_| Decision::Reject,
+        fail_if_approval,
     )
     .await;
     assert_eq!(
-        assigned_env.approvals, 1,
-        "env with variable assignments must remain wrapped and require approval"
+        plain.approvals, 0,
+        "duplicated env + ls must auto-run: {plain_content}"
     );
-    assert!(
-        assigned_env.details[0].contains("wrapper/launcher"),
-        "env with variable assignments must keep the launcher justification: {}",
-        assigned_env.details[0]
+    assert_eq!(
+        tool_end_status(&plain),
+        Some(ActivityStatus::Success),
+        "{plain_content}"
     );
 }
 

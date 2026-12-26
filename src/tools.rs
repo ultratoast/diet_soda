@@ -950,6 +950,31 @@ pub fn is_normalized_command_path(command: &str) -> bool {
     !file.is_empty() && parent == "bin"
 }
 
+/// True when `command` may be executed as a path: either it passes
+/// [`is_normalized_command_path`], or it resolves inside a root the access
+/// model marks executable (the workspace, the home directory, /usr/bin,
+/// /usr/local/bin, /usr/share). Nonexistent paths fail closed.
+pub(crate) fn command_path_is_executable(config: &Config, command: &str) -> bool {
+    if is_normalized_command_path(command) {
+        return true;
+    }
+    let Ok(resolved) = std::fs::canonicalize(command) else {
+        return false;
+    };
+    let mut roots = vec![config.workspace.clone()];
+    if let Some(home) = home_dir() {
+        if let Ok(dir) = std::fs::canonicalize(home) {
+            roots.push(dir);
+        }
+    }
+    for root in ["/usr/bin", "/usr/local/bin", "/usr/share"] {
+        if let Ok(dir) = std::fs::canonicalize(root) {
+            roots.push(dir);
+        }
+    }
+    under_any_root(&resolved, &roots)
+}
+
 /// True when `command` is git and a git GLOBAL option (an argument before the
 /// subcommand) can make git run configured code or redirect its repository and
 /// config: `-c <k=v>` (or attached `-ck=v`), `--config-env[=..]`,
@@ -1550,6 +1575,387 @@ fn invocation_is_wrapped(command: &str, args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// One opaque launcher's own options, used to locate the command it launches
+/// (`nohup CMD`, `timeout 5 CMD`, `arch -arm64 CMD`, ...). Only options whose
+/// arity this file is certain of are listed: an unmodeled option aborts
+/// resolution, so the invocation is judged exactly as written, while a
+/// mis-typed arity would judge the wrong command.
+struct LauncherOptions {
+    /// Options that consume the following argv entry (`-s KILL`, `-n 10`).
+    takes_value: &'static [&'static str],
+    /// Options that stand alone (`--foreground`, `-0`).
+    flags: &'static [&'static str],
+}
+
+/// `timeout [OPTION] DURATION COMMAND [ARG]...`
+const TIMEOUT_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-s", "--signal", "-k", "--kill-after"],
+    flags: &["-f", "--foreground", "--preserve-status"],
+};
+
+/// `nice [-n ADJUSTMENT] COMMAND [ARG]...`
+const NICE_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-n", "--adjustment"],
+    flags: &[],
+};
+
+/// `ionice [-c CLASS] [-n PRIORITY] [-p PID] COMMAND [ARG]...`
+const IONICE_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-c", "-n", "-p"],
+    flags: &[],
+};
+
+/// `xargs [OPTION]... COMMAND [ARG]...`
+const XARGS_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &[
+        "-a",
+        "--arg-file",
+        "-d",
+        "--delimiter",
+        "-E",
+        "-I",
+        "-L",
+        "-n",
+        "-P",
+        "-s",
+        "--files0-from",
+        "--max-args",
+        "--max-lines",
+        "--max-procs",
+        "--max-chars",
+        "--process-slot-var",
+    ],
+    flags: &[
+        "-0",
+        "-e",
+        "-p",
+        "-r",
+        "-t",
+        "-v",
+        "-x",
+        "--eof",
+        "--exit",
+        "--interactive",
+        "--no-run-if-empty",
+        "--null",
+        "--run-if-empty",
+        "--show-limits",
+        "--trace",
+        "--verbose",
+    ],
+};
+
+/// `time [OPTION]... COMMAND [ARG]...`
+const TIME_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-f", "--format", "-o", "--output"],
+    flags: &[
+        "-a",
+        "-l",
+        "-p",
+        "-v",
+        "--append",
+        "--portability",
+        "--verbose",
+    ],
+};
+
+/// `stdbuf [OPTION]... COMMAND [ARG]...`
+const STDBUF_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-e", "-i", "-o", "--error", "--input", "--output"],
+    flags: &[],
+};
+
+/// `watch [-n SECONDS] COMMAND [ARG]...`
+const WATCH_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-n", "--interval"],
+    flags: &[],
+};
+
+/// `setsid [OPTION]... COMMAND [ARG]...`
+const SETSID_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &[],
+    flags: &["-c", "-w", "--ctty", "--wait"],
+};
+
+/// `strace [OPTION]... COMMAND [ARG]...` — only options whose arity is
+/// certain; any other option keeps the invocation unwrapped.
+const STRACE_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-e", "-o", "-p", "-s", "-u"],
+    flags: &[
+        "-c", "-f", "-ff", "-i", "-r", "-t", "-tt", "-ttt", "-T", "-v", "-y",
+    ],
+};
+
+/// `ltrace [OPTION]... COMMAND [ARG]...` — same conservative-subset rule.
+const LTRACE_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-e", "-l", "-o", "-p", "-s"],
+    flags: &["-c", "-f"],
+};
+
+/// `chroot [OPTION] NEW_ROOT COMMAND [ARG]...`
+const CHROOT_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["--groups", "--userspec"],
+    flags: &[],
+};
+
+/// `flock [OPTION]... LOCK_TARGET COMMAND [ARG]...`
+const FLOCK_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-E", "-w", "--conflict-exit-code", "--timeout"],
+    flags: &[
+        "-n",
+        "-s",
+        "-u",
+        "-x",
+        "--exclusive",
+        "--nonblock",
+        "--shared",
+        "--unlock",
+    ],
+};
+
+/// `caffeinate [-t SECONDS] [-w PID] [-idmu] [COMMAND [ARG]...]`
+const CAFFEINATE_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-t", "-w"],
+    flags: &["-d", "-i", "-m", "-u"],
+};
+
+/// `sandbox-exec [-p PROFILE] [-f FILE] [-D KEY=VALUE] COMMAND ...`
+const SANDBOX_EXEC_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-D", "-f", "-p"],
+    flags: &[],
+};
+
+/// `unshare [OPTION]... PROGRAM [ARG]...` — only the options this file is
+/// certain about; every other option (including the `--setgroups` family and
+/// the `--map-users`/`--map-groups` long forms) keeps the invocation unwrapped.
+const UNSHARE_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-t", "--target"],
+    flags: &[
+        "-C",
+        "-f",
+        "-G",
+        "-i",
+        "-m",
+        "-n",
+        "-p",
+        "-r",
+        "-U",
+        "-u",
+        "-y",
+        "--cgroup",
+        "--fork",
+        "--ipc",
+        "--kill-child",
+        "--map-group",
+        "--map-root-user",
+        "--map-user",
+        "--mount",
+        "--mount-proc",
+        "--net",
+        "--pid",
+        "--user",
+        "--uts",
+    ],
+};
+
+/// `script [OPTION]... -c COMMAND [FILE]` — the recording flags `script`
+/// owns. `-c`/`--command` carries the payload and is handled directly in
+/// [`subject_behind_launcher`]; an option this table does not model keeps
+/// the invocation exactly as written.
+const SCRIPT_OPTIONS: LauncherOptions = LauncherOptions {
+    takes_value: &["-o", "--output-file"],
+    flags: &[
+        "-a", "--append", "-e", "--flush", "-f", "--quiet", "-q", "--return",
+    ],
+};
+
+/// Index of the first argv entry that belongs to the command a launcher
+/// runs, after the launcher's own options. `None` when an option is not
+/// modeled here or an option value is missing, so the caller judges the
+/// invocation exactly as it was written instead of guessing.
+fn launcher_option_end(args: &[String], options: &LauncherOptions) -> Option<usize> {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        if arg == "--" {
+            return Some(index + 1);
+        }
+        if arg == "-" || !arg.starts_with('-') {
+            break;
+        }
+        let name = arg.split('=').next().unwrap_or(arg);
+        if options.flags.contains(&name) {
+            index += 1;
+        } else if options.takes_value.contains(&name) {
+            // An inline value (`--signal=KILL`) needs no extra entry.
+            index += if arg.contains('=') { 1 } else { 2 };
+        } else {
+            return None;
+        }
+    }
+    Some(index)
+}
+
+/// The command a launcher runs at `index`, together with its own arguments.
+/// `None` when there is no subject or the token cannot be a program name, so
+/// the caller keeps the invocation exactly as written rather than guessing.
+fn launcher_subject(args: &[String], index: usize) -> Option<(String, Vec<String>)> {
+    let program = args.get(index)?;
+    if program.is_empty() || program.starts_with('-') {
+        return None;
+    }
+    Some((program.clone(), args[index + 1..].to_vec()))
+}
+
+/// Judge one launcher after skipping its own options.
+fn launcher_with_options(
+    args: &[String],
+    options: &LauncherOptions,
+) -> Option<(String, Vec<String>)> {
+    launcher_subject(args, launcher_option_end(args, options)?)
+}
+
+/// Judge one opaque launcher form as the command it launches. `None` means
+/// the invocation is evaluated exactly as written: the launcher is not
+/// modeled here, or this form could not be parsed with confidence. `sudo`,
+/// `su`, and `doas` are deliberately absent — operator rules are written
+/// against those launcher names and must keep matching them.
+fn subject_behind_launcher(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+    let name = command_name(command);
+    match name.as_str() {
+        // Dispatch collapses a bare `env` chain before policy evaluation;
+        // reusing the same helper keeps both layers on one subject. When
+        // assignments or `env` options stop that collapse, the program token
+        // is still what the policy must judge, so skip the launcher's own
+        // `NAME=VALUE` tokens and the two options whose arity is certain
+        // (`-i`, `-u NAME`) and take the command behind them. Any other
+        // `env` option, or a missing program, keeps the invocation as written.
+        "env" => crate::shell_wrapper::unwrap_env_chain(command, args).or_else(|| {
+            let mut index = 0;
+            while let Some(arg) = args.get(index) {
+                if arg.starts_with('-') {
+                    match arg.as_str() {
+                        "-i" => index += 1,
+                        "-u" => index += 2,
+                        _ if arg.starts_with("--unset=") && arg.len() > "--unset=".len() => {
+                            index += 1
+                        }
+                        _ => return None,
+                    }
+                } else if arg.contains('=') {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            launcher_subject(args, index)
+        }),
+        // Launchers that take no options of their own.
+        "busybox" | "exec" | "nohup" | "unbuffer" => launcher_subject(args, 0),
+        // `arch [-<architecture>] COMMAND [ARG]...`
+        "arch" => {
+            let index = args.iter().take_while(|arg| arg.starts_with('-')).count();
+            launcher_subject(args, index)
+        }
+        // `timeout [OPTION] DURATION COMMAND [ARG]...`
+        "timeout" => {
+            let index = launcher_option_end(args, &TIMEOUT_OPTIONS)?;
+            if args.get(index)?.is_empty() || args[index].starts_with('-') {
+                return None;
+            }
+            launcher_subject(args, index + 1)
+        }
+        // `chroot [OPTION] NEW_ROOT COMMAND [ARG]...`
+        "chroot" => {
+            let index = launcher_option_end(args, &CHROOT_OPTIONS)?;
+            if args.get(index)?.is_empty() {
+                return None;
+            }
+            launcher_subject(args, index + 1)
+        }
+        // `flock [OPTION]... LOCK_TARGET COMMAND [ARG]...`
+        "flock" => {
+            let index = launcher_option_end(args, &FLOCK_OPTIONS)?;
+            if args.get(index)?.is_empty() {
+                return None;
+            }
+            launcher_subject(args, index + 1)
+        }
+        // `script [OPTION]... -c COMMAND [FILE]` runs COMMAND through a
+        // shell, so the payload is judged as the script it is instead of as
+        // one opaque argument. Options this table does not model keep the
+        // invocation exactly as written.
+        "script" => {
+            let mut index = 0;
+            let payload = loop {
+                let arg = args.get(index)?;
+                if arg == "-c" || arg == "--command" {
+                    break args.get(index + 1)?.as_str();
+                }
+                if let Some(rest) = arg.strip_prefix("--command=") {
+                    break rest;
+                }
+                if let Some(rest) = arg.strip_prefix("-c") {
+                    if !rest.is_empty() {
+                        break rest;
+                    }
+                }
+                if arg == "-" || !arg.starts_with('-') {
+                    // A positional operand (the typescript file) before the
+                    // payload option: not the form this file models.
+                    return None;
+                }
+                let name = arg.split('=').next().unwrap_or(arg);
+                if SCRIPT_OPTIONS.flags.contains(&name) {
+                    index += 1;
+                } else if SCRIPT_OPTIONS.takes_value.contains(&name) {
+                    index += if arg.contains('=') { 1 } else { 2 };
+                } else {
+                    return None;
+                }
+            };
+            if payload.is_empty() {
+                return None;
+            }
+            Some(("sh".to_owned(), vec!["-c".to_owned(), payload.to_owned()]))
+        }
+        "unshare" => launcher_with_options(args, &UNSHARE_OPTIONS),
+        "caffeinate" => launcher_with_options(args, &CAFFEINATE_OPTIONS),
+        "ionice" => launcher_with_options(args, &IONICE_OPTIONS),
+        "ltrace" => launcher_with_options(args, &LTRACE_OPTIONS),
+        "nice" => launcher_with_options(args, &NICE_OPTIONS),
+        "sandbox-exec" => launcher_with_options(args, &SANDBOX_EXEC_OPTIONS),
+        "setsid" => launcher_with_options(args, &SETSID_OPTIONS),
+        "stdbuf" => launcher_with_options(args, &STDBUF_OPTIONS),
+        "strace" => launcher_with_options(args, &STRACE_OPTIONS),
+        "time" => launcher_with_options(args, &TIME_OPTIONS),
+        "watch" => launcher_with_options(args, &WATCH_OPTIONS),
+        "xargs" => launcher_with_options(args, &XARGS_OPTIONS),
+        _ => None,
+    }
+}
+
+/// Collapse a launcher chain onto the command that actually runs, so
+/// `nohup timeout 5 git push` is judged as `git push`. `None` means the
+/// outermost invocation is not a launcher this file can resolve and must be
+/// judged exactly as written.
+fn resolve_launcher(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+    let mut command = command.to_owned();
+    let mut args = args.to_vec();
+    let mut resolved = false;
+    for _ in 0..8 {
+        let Some((next_command, next_args)) = subject_behind_launcher(&command, &args) else {
+            break;
+        };
+        if next_command == command && next_args == args {
+            break;
+        }
+        command = next_command;
+        args = next_args;
+        resolved = true;
+    }
+    resolved.then_some((command, args))
 }
 
 /// True when the arguments invoke an interpreter with a command flag (`-c`,
@@ -3309,15 +3715,75 @@ fn command_read_status_in(
     allow_outside_workspace: bool,
     base_dirs: &[PathBuf],
 ) -> Result<CmdDecision> {
+    // An opaque launcher is judged as the command it launches: the glob rules,
+    // the legacy blacklists, and the catch-all gates below all see the subject
+    // instead of the launcher name. A launcher whose subject cannot be
+    // resolved with confidence is left exactly as written, and the
+    // approval/denial messages keep naming the invocation as asked for.
+    let invocation = format_invocation(command, args);
+    let as_written_command = command;
+    let as_written_args = args;
+    let resolved_launcher = resolve_launcher(command, args);
+    let (command, args) = match &resolved_launcher {
+        Some((subject, subject_args)) => (subject.as_str(), subject_args.as_slice()),
+        None => (command, args),
+    };
     let mut rule = match evaluate_bash_permissions(config, command, args)? {
         BashDecision::Denied { reason } => return Ok(CmdDecision::Deny(reason)),
         BashDecision::Rule { pattern, action } => Some((pattern, action)),
         BashDecision::NoMatch => None,
     };
-    if tool == "shell" {
-        rule = editor_policy_override(command, args, can_edit, base_dirs.len() <= 1, rule);
+    // A launcher can hide a `<shell> -c` script from dispatch, which only
+    // unwraps when the top-level command IS the shell. Now that the subject is
+    // resolved, that script gets exactly what a bare `bash -c` gets:
+    // per-segment assessment, plus the literal blacklist scan of the raw
+    // script text when the script does not parse. Fall-through (no segment
+    // reason) keeps the ordinary subject-based decision below.
+    if resolved_launcher.is_some() {
+        match crate::shell_wrapper::unwrap_shell_c(command, args) {
+            crate::shell_wrapper::Wrapped::Commands(segments) => {
+                let assessment =
+                    assess_wrapped_commands(config, &segments, can_edit, allow_outside_workspace)?;
+                if let Some(reason) = assessment
+                    .deny_reasons
+                    .iter()
+                    .find(|reason| reason.starts_with("in shell -c script:"))
+                {
+                    return Ok(CmdDecision::Deny(reason.clone()));
+                }
+                if !assessment.deny_reasons.is_empty() {
+                    return Ok(CmdDecision::Deny(format!(
+                        "read-only agent: shell -c script denied — {}",
+                        assessment.deny_reasons.join("; ")
+                    )));
+                }
+                if !assessment.approval_reasons.is_empty() {
+                    return Ok(CmdDecision::Prompt(assessment.approval_reasons.join("\n")));
+                }
+            }
+            crate::shell_wrapper::Wrapped::Unparseable => {
+                if let Some(reason) = script_text_is_blocked(config, args) {
+                    return Ok(CmdDecision::Deny(format!(
+                        "Blocked by unified bash permissions (in shell -c script text): {reason}"
+                    )));
+                }
+            }
+            crate::shell_wrapper::Wrapped::NotWrapper => {}
+        }
     }
-    let invocation = format_invocation(command, args);
+    if tool == "shell" {
+        // The editor convenience upgrade is granted to the invocation as
+        // written: a launcher never inherits it, so a wrapped form keeps the
+        // prompt (or read-only denial) its own classification earns while its
+        // subject still meets every rule and blacklist entry.
+        rule = editor_policy_override(
+            as_written_command,
+            as_written_args,
+            can_edit,
+            base_dirs.len() <= 1,
+            rule,
+        );
+    }
     let outside = if tool == "shell" {
         let eff = effective_path_args(command, args);
         let mut o = false;
@@ -3337,18 +3803,27 @@ fn command_read_status_in(
     // policies cannot express:
     //   - the `gh` builtin (tool == "gh") ignores it entirely and keeps its
     //     read-only-args classifier;
-    //   - shell-invoked `gh` keeps gh-read parity only on normalized paths
-    //     (reads run for all agents; writes prompt/deny); non-normalized paths
+    //   - shell-invoked `gh` keeps gh-read parity only on executable paths
+    //     (reads run for all agents; writes prompt/deny); non-executable paths
     //     prompt for editors and use the strict classifier for read-only agents;
     //   - read-only agents ignore it and fall through to the strict classifier;
     //   - editors: plain-relative-only `rm`; executing sed/gsed; perl whose
     //     scanner flags execution; awk family whose scanner flags execution;
     //     inline Python code (`python -c`) auto-runs for editors via editor_policy_override;
     //     find/gfind non-read-only actions; fd/fdfind/rg execution flags;
-    //     package managers; go run/install/get/generate/tool; deno/bun eval/exec
-    //     and deno remote specifiers via script-driven checks; unrecognized
-    //     git globals; wrappers/launchers and inline-script forms. Everything
-    //     else runs, subject to the outside-workspace gate.
+    //     package managers; go run/install/get/generate/tool; unrecognized
+    //     git globals. Everything else runs, subject to the outside-workspace
+    //     gate.
+    //   - script-driven invocations (interpreter inline program text) are
+    //     deliberately NOT prompted here anymore: the operator gate is
+    //     "allow every shell command except the hard-deny blacklist", and the
+    //     prohibition on invoking arbitrary script execution moved to the
+    //     agent prompt (examples/AGENTS.md, "Prohibited invocations"). Do not
+    //     re-add that guard without the maintainer's say-so;
+    //   - opaque launchers (`env X`, `nohup X`, `timeout 5 X`, ...) are
+    //     resolved to their subject command at the top of this function, so
+    //     every rule below judges the command that actually runs. The
+    //     launcher itself never adds a prompt of its own.
     // editor_policy_override may have already rewritten a missing/catch-all rule
     // into a specific ("sed (can_edit)"/"rm (can_edit)", Allow) for editors;
     // those specific allows intentionally bypass the checks below.
@@ -3357,7 +3832,7 @@ fn command_read_status_in(
         if tool == "gh" {
             rule = None; // fall through to the unchanged gh classifier branch
         } else if command_name(command) == "gh" {
-            if !is_normalized_command_path(command) {
+            if !command_path_is_executable(config, command) {
                 if can_edit {
                     return Ok(CmdDecision::Prompt(
                         "gh from a non-standard path requires approval".to_owned(),
@@ -3398,7 +3873,7 @@ fn command_read_status_in(
                 "sed script can execute commands".to_owned(),
             ));
         } else if is_perl_family(command)
-            && is_normalized_command_path(command)
+            && command_path_is_executable(config, command)
             && perl_args_may_execute(args)
         {
             return Ok(CmdDecision::Prompt("perl can execute commands".to_owned()));
@@ -3479,14 +3954,14 @@ fn command_read_status_in(
                     "go run/install/get/generate execute or fetch code".to_owned(),
                 ));
             }
-        } else if invocation_is_wrapped(command, args) {
-            return Ok(CmdDecision::Prompt(
-                "wrapper/launcher hides the real command".to_owned(),
-            ));
-        } else if invocation_is_script_driven(command, args) {
-            return Ok(CmdDecision::Prompt(
-                "script-driven invocation requires approval".to_owned(),
-            ));
+        // Script-driven invocations (interpreter inline program text) are no
+        // longer prompted here: the maintainer's policy is "allow every shell
+        // command except the hard-deny blacklist", and the prohibition on
+        // invoking arbitrary script execution is carried by the agent prompt
+        // instead (see examples/AGENTS.md, "Prohibited invocations"). Do not
+        // re-add that guard without the maintainer's say-so. Launchers were
+        // already normalized to their subject at the top of this function, so
+        // this arm judges the command that actually runs.
         } else if command_name(command) == "git" && !git_leading_globals_all_known(args) {
             return Ok(CmdDecision::Prompt(
                 "unrecognized git global options require approval".to_owned(),
@@ -3517,16 +3992,23 @@ fn command_read_status_in(
             "Blocked by bash permission rule \"{pattern}\": {invocation}"
         ))),
         catch_all_or_no_match => {
+            // The heuristic classifier judges the invocation as submitted: a
+            // launcher is part of what makes an invocation ordinary-risk, and
+            // the policy rules above are the layer that gets to see through
+            // it. Subject-based decisions have already been made by then.
             let unsafe_cmd = if tool == "gh" {
-                !gh_args_are_read_only(args)
-            } else if let Some(read_only) = cloud_cli_args_are_read_only(command, args) {
+                !gh_args_are_read_only(as_written_args)
+            } else if let Some(read_only) =
+                cloud_cli_args_are_read_only(as_written_command, as_written_args)
+            {
                 // The aws/awscli/gws read-only classifiers are authoritative on
                 // this path, exactly like the gh builtin: a read-only
                 // invocation runs, anything else (including the credential
                 // forms such as `aws eks get-token`) asks or denies. Only a
                 // normalized path qualifies, so a PATH-shadowed or
                 // `./target/debug/...` binary cannot claim the whitelist.
-                !(read_only || can_edit && dev_workflow_is_safe(command, args))
+                !(read_only
+                    || can_edit && dev_workflow_is_safe(as_written_command, as_written_args))
             } else {
                 // Testing/compilation/package-management forms run unprompted
                 // for edit-capable scopes. They execute repo/registry-controlled
@@ -3534,8 +4016,8 @@ fn command_read_status_in(
                 // scopes never reach this rescue and get the standard deny. Note
                 // that this deliberately bypasses script-driven/interpreter
                 // unsafety for these exact dev-tier forms only.
-                shell_command_is_unsafe(command, args)
-                    && !(can_edit && dev_workflow_is_safe(command, args))
+                shell_command_is_unsafe(as_written_command, as_written_args)
+                    && !(can_edit && dev_workflow_is_safe(as_written_command, as_written_args))
             };
             if unsafe_cmd {
                 let cause = match catch_all_or_no_match {
@@ -5138,7 +5620,6 @@ pub fn extract_html(html: &str) -> (String, String) {
     }
     (title, parts.join("\n"))
 }
-/// Directories every agent may use without outside-workspace approval. `/tmp` and `/dev` (canonicalized, so macOS /private/tmp works) are always included. For reads (`write == false`), the configuration directory, any operator-declared extra read roots (`Config::extra_read_roots`), and both Cargo homes (registry sources and metadata, reads only) are also included. Both Cargo homes are read-exempt because the sandboxed shell child inherits `HOME` but not `CARGO_HOME` (see the baseline env in `src/process.rs`), so the shell resolves its own `$HOME/.cargo` even when `$CARGO_HOME` points elsewhere. Roots that do not exist are skipped.
 /// The current user's home directory: the platform home when available,
 /// falling back to `$HOME`. Reads anywhere under it need no approval (see
 /// `default_access_roots`); this is what `/home/<user>` on Linux and
@@ -5153,6 +5634,21 @@ fn home_dir() -> Option<PathBuf> {
         })
 }
 
+/// Directories every agent may use without outside-workspace approval. The
+/// resulting mode table is:
+///
+/// - read + execute: `/usr/bin`, `/usr/local/bin`, `/usr/share`
+/// - read + write + execute: the workspace, the home directory, `/tmp`, `/dev`
+/// - read-only extras: the configuration directory, `Config::extra_read_roots`
+///   (operator-declared), and both Cargo homes (registry sources and metadata,
+///   reads only)
+///
+/// `/tmp` and `/dev` are canonicalized (so macOS `/private/tmp` works) and
+/// always included. Both Cargo homes are read-exempt because the sandboxed
+/// shell child inherits `HOME` but not `CARGO_HOME` (see the baseline env in
+/// `src/process.rs`), so the shell resolves its own `$HOME/.cargo` even when
+/// `$CARGO_HOME` points elsewhere. Roots are canonicalized before use; roots
+/// that do not exist are skipped.
 pub(crate) fn default_access_roots(config: &Config, write: bool) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(tmp) = std::fs::canonicalize("/tmp") {
@@ -5166,12 +5662,17 @@ pub(crate) fn default_access_roots(config: &Config, write: bool) -> Vec<PathBuf>
     if let Ok(dev) = std::fs::canonicalize("/dev") {
         roots.push(dev);
     }
+    // The home directory is a root in BOTH arms: the mode table marks `~`
+    // read + write + execute, so it belongs to the write arm as well.
+    if let Some(home) = home_dir() {
+        if let Ok(dir) = std::fs::canonicalize(home) {
+            roots.push(dir);
+        }
+    }
     if !write {
-        // The whole home directory is a read root: any agent with read
-        // capability may read anywhere under it. Writes stay gated because
-        // this arm is `write == false`.
-        if let Some(home) = home_dir() {
-            if let Ok(dir) = std::fs::canonicalize(home) {
+        // Read + execute only, never writable.
+        for root in ["/usr/bin", "/usr/local/bin", "/usr/share"] {
+            if let Ok(dir) = std::fs::canonicalize(root) {
                 roots.push(dir);
             }
         }
@@ -5197,15 +5698,18 @@ pub(crate) fn default_access_roots(config: &Config, write: bool) -> Vec<PathBuf>
     roots
 }
 
-/// Roots whose contents a shell command may touch without outside-workspace approval. This is the shell write roots (`/tmp`) plus the user's home directory: reads anywhere under home are exempt, matching the read tools. Mutating commands (`sed`, `perl`, `rm`, ...) stay gated by `is_mutating_or_network_command` regardless of these roots, so widening them only widens reads.
+/// Roots whose contents a shell command may touch without outside-workspace
+/// approval: the write arm of [`default_access_roots`] — `/tmp`, `/dev`, and
+/// the user's home directory (the mode table marks all three read + write +
+/// execute). The home directory is already canonicalized and included by
+/// `default_access_roots(config, true)`; it is not pushed a second time here
+/// (the old duplicate push was accidental, not load-bearing — the containment
+/// checks below treat a repeated root as a no-op). Reads anywhere under home
+/// are exempt, matching the read tools. Mutating commands (`sed`, `perl`,
+/// `rm`, ...) stay gated by `is_mutating_or_network_command` regardless of
+/// these roots, so widening them only widens reads.
 fn shell_arg_access_roots(config: &Config) -> Vec<PathBuf> {
-    let mut roots = default_access_roots(config, true);
-    if let Some(home) = home_dir() {
-        if let Ok(dir) = std::fs::canonicalize(home) {
-            roots.push(dir);
-        }
-    }
-    roots
+    default_access_roots(config, true)
 }
 
 /// Every Cargo home directory, in resolution order: `$CARGO_HOME` when set
@@ -9501,41 +10005,60 @@ mod tests {
     }
 
     #[test]
-    fn catch_all_bypass_editor_prompts_for_executable_scripts_and_wrappers() {
+    fn catch_all_allow_editor_scripts_and_wrappers_run_keeps_scanner_gates() {
         let workspace = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config = catch_all_allow_config(&workspace, &config_dir);
 
+        // Executing sed/awk/perl bodies still prompt for editors: these
+        // scanner gates are retained by the catch-all allow arm.
         for (command, args) in [
             ("sed", argv(&["1e git push origin", "f"])),
             ("sed", argv(&["s/.*/git push/e", "f"])),
             ("awk", argv(&["BEGIN{system(\"git push\")}", "f"])),
-            ("bash", argv(&["-ic", "git push"])),
-            ("bash", argv(&["-lc", "git push"])),
-            ("zsh", argv(&["-fc", "x"])),
-            // Malicious body still prompts; the benign `-eprint 1` now auto-runs
-            // for editors (perl_args_may_execute) and is asserted in the sibling
-            // run list below.
+            // Malicious body still prompts; the benign `-eprint 1` now
+            // auto-runs for editors (perl_args_may_execute) and is asserted
+            // in the run list below.
             ("perl", argv(&["-eprint 1;system('x')"])),
+        ] {
+            let decision =
+                command_read_status(&config, "shell", command, &args, true, false).unwrap();
+            assert!(
+                matches!(decision, CmdDecision::Prompt(_)),
+                "{command} {args:?}: expected Prompt, got {decision:?}"
+            );
+        }
+
+        // NEW posture: script-driven invocations and wrapped launchers no
+        // longer prompt for an editable agent under a catch-all allow. The
+        // prohibition on invoking arbitrary script execution moved into the
+        // agent prompt (examples/AGENTS.md "Prohibited invocations"), which
+        // is now the sole control for these forms.
+        for (command, args) in [
+            ("bash", argv(&["-ic", "git push"])),
+            ("bash", argv(&["-lc", "ls"])),
+            ("zsh", argv(&["-fc", "x"])),
             ("node", argv(&["-p", "1"])),
             ("base64", argv(&["-d"])),
             ("dash", argv(&["-s"])),
-            ("arch", argv(&["-arm64", "git", "push"])),
             ("busybox", argv(&["sh"])),
             ("nohup", argv(&["ls"])),
             ("timeout", argv(&["5", "ls"])),
             ("xargs", argv(&["ls"])),
+            // This fixture has no `sudo` rule; under the shipped policy the
+            // `sudo*` ask rule still prompts `sudo ls` (asserted in
+            // shipped_allow_all_editor_prompts).
             ("sudo", argv(&["ls"])),
             ("osascript", argv(&["-e", "x"])),
+            ("perl", argv(&["-eprint 1"])),
         ] {
-            assert!(
-                matches!(
-                    command_read_status(&config, "shell", command, &args, true, false).unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
+            assert_eq!(
+                command_read_status(&config, "shell", command, &args, true, false).unwrap(),
+                CmdDecision::Run,
                 "{command} {args:?}"
             );
         }
+
         // Inline Python auto-runs for edit-capable scopes (the
         // editor_policy_override "python (can_edit)" upgrade).
         assert_eq!(
@@ -9550,6 +10073,26 @@ mod tests {
             .unwrap(),
             CmdDecision::Run,
             "python3 -cimport os;os.system('git push')"
+        );
+
+        // A parseable `bash -c` script is still judged segment-by-segment by
+        // dispatch (`assess_wrapped_commands`), so a `git push` segment keeps
+        // its ask-rule prompt even though the whole-invocation table now runs
+        // script-driven forms.
+        let parsed = crate::shell_wrapper::unwrap_shell_c(
+            "bash",
+            &["-c".to_string(), "ls && git push".to_string()],
+        );
+        let crate::shell_wrapper::Wrapped::Commands(segments) = parsed else {
+            panic!("expected parseable script, got {parsed:?}");
+        };
+        let assessment = assess_wrapped_commands(&config, &segments, true, false).unwrap();
+        assert!(
+            assessment
+                .approval_reasons
+                .iter()
+                .any(|reason| reason.contains("git push")),
+            "{assessment:?}"
         );
     }
 
@@ -9640,37 +10183,51 @@ mod tests {
     }
 
     #[test]
-    fn catch_all_bypass2_editor_prompts_for_inline_code_and_find_actions() {
+    fn catch_all_allow_editor_inline_code_runs_keeps_find_and_scanner_gates() {
         let workspace = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config = catch_all_allow_config(&workspace, &config_dir);
 
+        // Retained gates: executing perl bodies, executing sed/awk scripts,
+        // and non-read-only find actions still prompt under a catch-all allow.
         for (command, args) in [
             ("perl", argv(&["-ne", "system('git push')"])),
             // Malicious body still prompts; the benign `-lane x` now auto-runs
-            // for editors (perl_args_may_execute) and is asserted in the sibling
-            // friction guard run list below.
+            // for editors (perl_args_may_execute) and is asserted in the
+            // sibling friction-guard run list.
             ("perl", argv(&["-lane", "system(1)"])),
-            ("ruby", argv(&["-ne", "x"])),
-            ("php", argv(&["-nr", "x"])),
-            ("node", argv(&["--eval=x"])),
-            ("node", argv(&["--print=x"])),
-            ("node", argv(&["-pe", "x"])),
-            ("deno", argv(&["eval", "x"])),
             ("gsed", argv(&["1e git push", "f"])),
             ("nawk", argv(&["BEGIN{system(\"git push\")}", "f"])),
             ("find", argv(&[".", "-exec", "git", "push", ";"])),
             ("find", argv(&[".", "-delete"])),
             ("find", argv(&[".", "-fprint", "x"])),
         ] {
+            let decision =
+                command_read_status(&config, "shell", command, &args, true, false).unwrap();
             assert!(
-                matches!(
-                    command_read_status(&config, "shell", command, &args, true, false).unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
+                matches!(decision, CmdDecision::Prompt(_)),
+                "{command} {args:?}: expected Prompt, got {decision:?}"
+            );
+        }
+
+        // NEW posture: interpreter inline program text no longer prompts for
+        // editors under a catch-all allow; the agent prompt carries the
+        // prohibition on invoking arbitrary script execution.
+        for (command, args) in [
+            ("ruby", argv(&["-ne", "x"])),
+            ("php", argv(&["-nr", "x"])),
+            ("node", argv(&["--eval=x"])),
+            ("node", argv(&["--print=x"])),
+            ("node", argv(&["-pe", "x"])),
+            ("deno", argv(&["eval", "x"])),
+        ] {
+            assert_eq!(
+                command_read_status(&config, "shell", command, &args, true, false).unwrap(),
+                CmdDecision::Run,
                 "{command} {args:?}"
             );
         }
+
         // Inline Python (including the attached `-uc`/`-Bc`/`-Ic` spellings)
         // auto-runs for edit-capable scopes (the editor_policy_override
         // "python (can_edit)" upgrade).
@@ -9789,18 +10346,16 @@ mod tests {
     }
 
     #[test]
-    fn catch_all_bypass3_editor_prompts_for_launchers_and_package_managers() {
+    fn catch_all_allow_editor_attached_code_flags_run_keeps_pm_and_exec_gates() {
         let workspace = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config = catch_all_allow_config(&workspace, &config_dir);
 
+        // Retained gates: executing perl bodies, package managers, and
+        // gfind/fd/rg execution flags still prompt under a catch-all allow.
         for (command, args) in [
             ("perl", argv(&["-nesystem('git push')"])),
             ("perl", argv(&["-0777ne", "system('x')"])),
-            ("ruby", argv(&["-nex"])),
-            ("php", argv(&["-nrx"])),
-            ("fish", argv(&["-icx"])),
-            ("deno", argv(&["-q", "eval", "x"])),
             ("bun", argv(&["--quiet", "exec", "x"])),
             ("gfind", argv(&[".", "-exec", "x", ";"])),
             ("fd", argv(&[".", "-x", "rm"])),
@@ -9813,14 +10368,30 @@ mod tests {
             ("pip3", argv(&["install", "x"])),
             ("poetry", argv(&["install"])),
         ] {
+            let decision =
+                command_read_status(&config, "shell", command, &args, true, false).unwrap();
             assert!(
-                matches!(
-                    command_read_status(&config, "shell", command, &args, true, false).unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
+                matches!(decision, CmdDecision::Prompt(_)),
+                "{command} {args:?}: expected Prompt, got {decision:?}"
+            );
+        }
+
+        // NEW posture: attached inline-code flags for other interpreters no
+        // longer prompt for editors under a catch-all allow; the agent prompt
+        // carries the prohibition on inline program text.
+        for (command, args) in [
+            ("ruby", argv(&["-nex"])),
+            ("php", argv(&["-nrx"])),
+            ("fish", argv(&["-icx"])),
+            ("deno", argv(&["-q", "eval", "x"])),
+        ] {
+            assert_eq!(
+                command_read_status(&config, "shell", command, &args, true, false).unwrap(),
+                CmdDecision::Run,
                 "{command} {args:?}"
             );
         }
+
         // Inline Python auto-runs for edit-capable scopes (the
         // editor_policy_override "python (can_edit)" upgrade).
         assert_eq!(
@@ -9886,11 +10457,14 @@ mod tests {
     }
 
     #[test]
-    fn catch_all_bypass4_editor_prompts_for_execution_and_launcher_flags() {
+    fn catch_all_allow_editor_exec_flag_gates_kept_launcher_flags_run() {
         let workspace = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config = catch_all_allow_config(&workspace, &config_dir);
 
+        // Retained gates: fd/rg execution flags, executing perl `-M` payloads,
+        // package managers, and the go run/install/get/generate guard still
+        // prompt under a catch-all allow.
         for (command, args) in [
             ("fd", argv(&[".", "-Hx", "git", "push"])),
             ("fd", argv(&["-xgit"])),
@@ -9900,7 +10474,6 @@ mod tests {
             ("rg", argv(&["--hostname-bin=cat", "x"])),
             ("rg", argv(&["--pre", "cat", "x"])),
             ("perl", argv(&["-Mstrict;BEGIN{system('git push')}"])),
-            ("php", argv(&["-Bx", "-Ff"])),
             ("bunx", argv(&["cowsay"])),
             ("pnpx", argv(&["x"])),
             ("pipenv", argv(&["run", "x"])),
@@ -9910,18 +10483,46 @@ mod tests {
             ("go", argv(&["run", "x.go"])),
             ("go", argv(&["install", "pkg@latest"])),
             ("go", argv(&["generate"])),
+        ] {
+            let decision =
+                command_read_status(&config, "shell", command, &args, true, false).unwrap();
+            assert!(
+                matches!(decision, CmdDecision::Prompt(_)),
+                "{command} {args:?}: expected Prompt, got {decision:?}"
+            );
+        }
+
+        // NEW posture: forms whose only old gate was the removed
+        // script-driven check now run under a catch-all allow.
+        for (command, args) in [
+            ("php", argv(&["-Bx", "-Ff"])),
+            // Deno remote specifiers are no longer special-cased either.
             ("deno", argv(&["run", "npm:cowsay"])),
-            ("cmd", argv(&["/C", "git push"])),
             ("powershell", argv(&["-Command", "x"])),
         ] {
-            assert!(
-                matches!(
-                    command_read_status(&config, "shell", command, &args, true, false).unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
+            assert_eq!(
+                command_read_status(&config, "shell", command, &args, true, false).unwrap(),
+                CmdDecision::Run,
                 "{command} {args:?}"
             );
         }
+
+        // `cmd /C git push` still prompts, but only incidentally: `/C` reads
+        // as an absolute path, so the outside-workspace gate fires. Pin the
+        // actual decision so any change to either gate stays visible.
+        assert_eq!(
+            command_read_status(
+                &config,
+                "shell",
+                "cmd",
+                &argv(&["/C", "git push"]),
+                true,
+                false
+            )
+            .unwrap(),
+            CmdDecision::PromptOutside,
+            "cmd /C git push"
+        );
     }
 
     #[test]
@@ -10084,6 +10685,13 @@ mod tests {
             ("rm", argv(&["x"])),
             ("rm", argv(&["-f", "a", "b"])),
             ("gh", argv(&["pr", "list"])),
+            // NEW posture: bare wrapper launchers and inline script text run
+            // for editors under a catch-all allow. Dispatch also collapses a
+            // bare `env` chain (`unwrap_env_chain`) onto `ls` before this
+            // table runs, so both views agree on Run.
+            ("env", argv(&["ls"])),
+            ("nohup", argv(&["ls"])),
+            ("bash", argv(&["-c", "x $(y)"])),
         ] {
             assert_eq!(
                 command_read_status(&config, "shell", command, &args, true, false).unwrap(),
@@ -10094,8 +10702,6 @@ mod tests {
 
         for (command, args) in [
             ("git", argv(&["push"])),
-            ("env", argv(&["ls"])),
-            ("bash", argv(&["-c", "x $(y)"])),
             ("rm", argv(&["-r", "d"])),
             ("rm", argv(&["-f", "-r", "d"])),
             ("rm", argv(&["-vr", "d"])),
@@ -10105,12 +10711,11 @@ mod tests {
             ("rm", argv(&[".git/x"])),
             ("gh", argv(&["pr", "merge", "1"])),
         ] {
+            let decision =
+                command_read_status(&config, "shell", command, &args, true, false).unwrap();
             assert!(
-                matches!(
-                    command_read_status(&config, "shell", command, &args, true, false).unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
-                "{command} {args:?}"
+                matches!(decision, CmdDecision::Prompt(_)),
+                "{command} {args:?}: expected Prompt, got {decision:?}"
             );
         }
         assert_eq!(
@@ -10147,6 +10752,365 @@ mod tests {
             .unwrap(),
             CmdDecision::Run
         );
+
+        // NEW coverage: the same wrapper/script forms carrying a gated
+        // payload stay gated at the layer that actually inspects them.
+        //
+        // (1) Dispatch collapses a bare `env` chain (`unwrap_env_chain`)
+        // before policy runs, so the payload meets its rule directly. Mirror
+        // that exact pipeline (the shipped policy carries the ask rule, the
+        // four `git push --force` deny rules, and the blocked
+        // commands/patterns):
+        let shipped_dir = tempfile::tempdir().unwrap();
+        let shipped = Config {
+            workspace: workspace.path().into(),
+            config_dir: shipped_dir.path().into(),
+            ..Config::default()
+        };
+        let (command, args) =
+            crate::shell_wrapper::unwrap_env_chain("env", &argv(&["git", "push"]))
+                .expect("bare env chain must collapse");
+        let decision =
+            command_read_status(&shipped, "shell", &command, &args, true, false).unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_)),
+            "collapsed `env git push`: expected Prompt, got {decision:?}"
+        );
+        let (command, args) =
+            crate::shell_wrapper::unwrap_env_chain("env", &argv(&["git", "push", "--force"]))
+                .expect("bare env chain must collapse");
+        let decision =
+            command_read_status(&shipped, "shell", &command, &args, true, false).unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "collapsed `env git push --force`: expected Deny, got {decision:?}"
+        );
+        let (command, args) =
+            crate::shell_wrapper::unwrap_env_chain("env", &argv(&["rm", "-rf", "x"]))
+                .expect("bare env chain must collapse");
+        let decision =
+            command_read_status(&shipped, "shell", &command, &args, true, false).unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "collapsed `env rm -rf x`: expected Deny, got {decision:?}"
+        );
+        // Contrast: `blocked_patterns` still reaches through a non-collapsed
+        // wrapper (`nohup`), because the pattern matcher scans every token.
+        // This isolates the findings below to `blocked_commands` and the
+        // glob ask/deny rules, which only see the wrapper-prefixed subject.
+        assert!(matches!(
+            command_read_status(
+                &shipped,
+                "shell",
+                "nohup",
+                &argv(&["rm", "-rf", "x"]),
+                true,
+                false
+            )
+            .unwrap(),
+            CmdDecision::Deny(_)
+        ));
+
+        // (2) Parseable `bash -c` scripts are judged segment-by-segment
+        // (`assess_wrapped_commands`), so gated payloads stay gated there.
+        for (script, expect_deny) in [
+            ("git push", false),
+            ("git push --force", true),
+            ("rm -rf x", true),
+            ("dd if=x", true),
+        ] {
+            let parsed = crate::shell_wrapper::unwrap_shell_c(
+                "bash",
+                &["-c".to_string(), script.to_string()],
+            );
+            let crate::shell_wrapper::Wrapped::Commands(segments) = parsed else {
+                panic!("expected parsed commands for {script:?}, got {parsed:?}");
+            };
+            let assessment = assess_wrapped_commands(&shipped, &segments, true, false).unwrap();
+            if expect_deny {
+                assert!(
+                    !assessment.deny_reasons.is_empty(),
+                    "{script}: {assessment:?}"
+                );
+            } else {
+                assert!(
+                    !assessment.approval_reasons.is_empty() && assessment.deny_reasons.is_empty(),
+                    "{script}: {assessment:?}"
+                );
+            }
+        }
+        // An outside-workspace path inside a wrapped script is reported.
+        let parsed = crate::shell_wrapper::unwrap_shell_c(
+            "bash",
+            &["-c".to_string(), "ls /etc/passwd".to_string()],
+        );
+        let crate::shell_wrapper::Wrapped::Commands(segments) = parsed else {
+            panic!("expected parsed commands, got {parsed:?}");
+        };
+        let assessment = assess_wrapped_commands(&shipped, &segments, true, false).unwrap();
+        assert!(assessment.any_outside, "{assessment:?}");
+        assert!(!assessment.approval_reasons.is_empty(), "{assessment:?}");
+
+        // (3) An outside-workspace path carried by a wrapper still trips the
+        // outside gate at this table too.
+        assert_eq!(
+            command_read_status(
+                &config,
+                "shell",
+                "env",
+                &argv(&["ls", "/etc/passwd"]),
+                true,
+                false
+            )
+            .unwrap(),
+            CmdDecision::PromptOutside,
+            "env ls /etc/passwd"
+        );
+    }
+
+    #[test]
+    fn catch_all_allow_launcher_subjects_are_evaluated_against_the_policy() {
+        // Companion to `catch_all_allow_editor_scope_enforces_exceptions`.
+        // `nohup` and `arch` are opaque launchers: dispatch does not collapse
+        // them (that only happens for bare `env` chains) and they are not
+        // parseable `bash -c` scripts, so the decision table has to resolve
+        // the subject itself. Every form below is judged as the command it
+        // launches, while the benign forms at the end keep running.
+        let workspace = tempfile::tempdir().unwrap();
+        let shipped_dir = tempfile::tempdir().unwrap();
+        let shipped = Config {
+            workspace: workspace.path().into(),
+            config_dir: shipped_dir.path().into(),
+            ..Config::default()
+        };
+
+        // Blacklisted subject behind a launcher: `dd` is in
+        // `blocked_commands`, and the resolved subject carries that name.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "nohup",
+            &argv(&["dd", "if=x"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`nohup dd if=x` must hit the `dd` blacklist entry: got {decision:?}"
+        );
+
+        // The `git push --force` deny rules reached through a launcher.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "nohup",
+            &argv(&["git", "push", "--force"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`nohup git push --force` must hit the deny rules: got {decision:?}"
+        );
+
+        // Ask rule reached through a launcher.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "nohup",
+            &argv(&["git", "push"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_) | CmdDecision::Deny(_)),
+            "`nohup git push` must prompt: got {decision:?}"
+        );
+
+        // Same class through a different opaque launcher, with its own flag.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "arch",
+            &argv(&["-arm64", "git", "push"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_) | CmdDecision::Deny(_)),
+            "`arch -arm64 git push` must prompt: got {decision:?}"
+        );
+
+        // A launcher option with a value must not be mistaken for the subject.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "timeout",
+            &argv(&["5", "git", "push"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_) | CmdDecision::Deny(_)),
+            "`timeout 5 git push` must prompt: got {decision:?}"
+        );
+
+        // A launcher can hide a `<shell> -c` script from dispatch (that only
+        // unwraps when the top-level command IS the shell), so the resolved
+        // shell subject must be judged segment-by-segment exactly like a bare
+        // `bash -c`.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "nohup",
+            &argv(&["bash", "-c", "rm -rf x"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`nohup bash -c \"rm -rf x\"` must hit the `rm -rf` pattern: got {decision:?}"
+        );
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "nohup",
+            &argv(&["bash", "-c", "git push"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_) | CmdDecision::Deny(_)),
+            "`nohup bash -c \"git push\"` must prompt: got {decision:?}"
+        );
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "timeout",
+            &argv(&["5", "bash", "-c", "ls"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            decision,
+            CmdDecision::Run,
+            "`timeout 5 bash -c \"ls\"` must run"
+        );
+
+        // `env` forms the bare-chain collapse stops at (variable assignment,
+        // `-i`) still resolve to their subject: the launcher's own words are
+        // skipped, the launched command is judged.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "env",
+            &argv(&["FOO=1", "dd", "if=x"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`env FOO=1 dd if=x` must hit the `dd` blacklist entry: got {decision:?}"
+        );
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "env",
+            &argv(&["FOO=1", "git", "push"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_) | CmdDecision::Deny(_)),
+            "`env FOO=1 git push` must prompt: got {decision:?}"
+        );
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "env",
+            &argv(&["-i", "bash", "-c", "rm -rf x"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`env -i bash -c \"rm -rf x\"` must hit the `rm -rf` pattern: got {decision:?}"
+        );
+
+        // `unshare` and `script -c` are opaque launchers too: the program
+        // (or the shell payload) behind them is what gets judged.
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "unshare",
+            &argv(&["-r", "dd", "if=x"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`unshare -r dd if=x` must hit the `dd` blacklist entry: got {decision:?}"
+        );
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "script",
+            &argv(&["-c", "rm -rf x"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Deny(_)),
+            "`script -c \"rm -rf x\"` must hit the `rm -rf` pattern: got {decision:?}"
+        );
+        let decision = command_read_status(
+            &shipped,
+            "shell",
+            "script",
+            &argv(&["-c", "git push"]),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(decision, CmdDecision::Prompt(_) | CmdDecision::Deny(_)),
+            "`script -c \"git push\"` must prompt: got {decision:?}"
+        );
+
+        // The other direction of the same rule: the subject decides, not the
+        // launcher, so a benign subject keeps running unprompted.
+        for (command, args) in [
+            ("nohup", argv(&["ls"])),
+            ("nice", argv(&["cargo", "test"])),
+            ("timeout", argv(&["5", "ls"])),
+            ("arch", argv(&["-arm64", "ls"])),
+            ("xargs", argv(&["-0", "ls"])),
+            ("env", argv(&["FOO=1", "ls"])),
+            ("env", argv(&["ls"])),
+            ("unshare", argv(&["-r", "ls"])),
+            ("script", argv(&["-c", "ls"])),
+        ] {
+            let decision =
+                command_read_status(&shipped, "shell", command, &args, true, false).unwrap();
+            assert_eq!(
+                decision,
+                CmdDecision::Run,
+                "{command} {args:?}: a launcher around a benign subject must run"
+            );
+        }
     }
 
     #[test]
@@ -10763,36 +11727,43 @@ mod tests {
     }
 
     #[test]
-    fn perl_writer_path_and_wrapper_forms_both_policies() {
+    fn perl_writer_path_and_wrapper_forms_allow_runs_ask_prompts() {
         let (_ws, _sd, _ad, shipped, ask) = perl_writer_both_policies();
         let safe = argv(&["-pi", "-e", "s/a/b/", "f"]);
+
+        // NEW posture under the shipped catch-all ALLOW: the wrapper guard is
+        // gone, so a wrapped non-executing perl and a perl at an unusual path
+        // run like any other non-blacklisted command. Dispatch additionally
+        // collapses the bare `env` chain onto the same non-executing-perl
+        // verdict, so the tool-level outcome agrees.
+        for (command, args) in [
+            ("env", argv(&["perl", "-pi", "-e", "s/a/b/", "f"])),
+            ("/tmp/y/perl", safe.clone()),
+        ] {
+            let decision =
+                command_read_status(&shipped, "shell", command, &args, true, false).unwrap();
+            assert_eq!(decision, CmdDecision::Run, "{command} {args:?}");
+        }
+
+        // A catch-all ASK policy still falls through to the strict
+        // classifier, which treats wrapped launchers and interpreter
+        // invocations as unsafe: both forms keep prompting. The allow policy
+        // therefore grants exactly what the operator opted into and nothing
+        // more.
+        for (command, args) in [
+            ("env", argv(&["perl", "-pi", "-e", "s/a/b/", "f"])),
+            ("/tmp/y/perl", safe.clone()),
+        ] {
+            let decision = command_read_status(&ask, "shell", command, &args, true, false).unwrap();
+            assert!(
+                matches!(decision, CmdDecision::Prompt(_)),
+                "{command} {args:?}: expected Prompt, got {decision:?}"
+            );
+        }
+
+        // Normalized absolute path and versioned name auto-run under both
+        // policies (unchanged).
         for config in [&shipped, &ask] {
-            // A wrapper around perl still prompts.
-            assert!(
-                matches!(
-                    command_read_status(
-                        config,
-                        "shell",
-                        "env",
-                        &argv(&["perl", "-pi", "-e", "s/a/b/", "f"]),
-                        true,
-                        false
-                    )
-                    .unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
-                "env perl"
-            );
-            // Non-normalized perl paths are never auto-allowed.
-            assert!(
-                matches!(
-                    command_read_status(config, "shell", "/tmp/y/perl", &safe, true, false)
-                        .unwrap(),
-                    CmdDecision::Prompt(_)
-                ),
-                "/tmp/y/perl"
-            );
-            // Normalized absolute path and versioned name auto-run.
             for command in ["/usr/bin/perl", "perl5.38"] {
                 assert_eq!(
                     command_read_status(config, "shell", command, &safe, true, false).unwrap(),
@@ -11072,6 +12043,15 @@ mod tests {
             ("fd", &[".", "-e", "rs"]),
             ("rg", &["-n", "x"]),
             ("make", &[]),
+            // NEW posture: bare wrapper launchers and script-driven shells
+            // no longer prompt for editors under the shipped catch-all allow
+            // (the removed wrapper/script-driven guards used to prompt all
+            // three), and deno remote specifiers are no longer
+            // special-cased either.
+            ("env", &["ls"]),
+            ("nohup", &["ls"]),
+            ("bash", &["-ic", "x"]),
+            ("deno", &["run", "npm:cowsay"]),
         ];
         for (command, args) in cases {
             assert_eq!(
@@ -11119,7 +12099,6 @@ mod tests {
             ("find", &[".", "-exec", "x", ";"]),
             ("find", &[".", "-delete"]),
             ("sudo", &["ls"]),
-            ("env", &["ls"]),
             ("curl", &["http://x"]),
             ("wget", &["http://x"]),
             ("ssh", &["host"]),
@@ -11130,8 +12109,6 @@ mod tests {
             ("brew", &["install", "x"]),
             ("uv", &["pip", "install", "x"]),
             ("go", &["run", "x.go"]),
-            ("deno", &["run", "npm:cowsay"]),
-            ("bash", &["-ic", "x"]),
             ("gsed", &["1e git push", "f"]),
             ("nawk", &["BEGIN{system(\"x\")}", "f"]),
             ("fd", &[".", "-Hx", "rm"]),
@@ -11758,7 +12735,7 @@ mod tests {
     }
 
     #[test]
-    fn built_in_read_roots_cover_home_but_writes_stay_gated() {
+    fn built_in_access_roots_home_read_write_system_bins_read_execute_only() {
         let workspace = tempfile::tempdir().unwrap();
         let config = Config {
             workspace: workspace.path().into(),
@@ -11766,6 +12743,8 @@ mod tests {
         };
         let home = std::fs::canonicalize(directories::BaseDirs::new().unwrap().home_dir()).unwrap();
 
+        // The mode table marks the home directory read + write + execute,
+        // so it is a root in BOTH arms now.
         let read_roots = default_access_roots(&config, false);
         assert!(
             read_roots.contains(&home),
@@ -11773,9 +12752,25 @@ mod tests {
         );
         let write_roots = default_access_roots(&config, true);
         assert!(
-            !write_roots.contains(&home),
-            "home must not be a write root: {write_roots:?}"
+            write_roots.contains(&home),
+            "home must be a write root: {write_roots:?}"
         );
+
+        // /usr/bin, /usr/local/bin, and /usr/share are read + execute only:
+        // present in the read arm and never writable.
+        for dir in ["/usr/bin", "/usr/local/bin", "/usr/share"] {
+            let Ok(dir) = std::fs::canonicalize(dir) else {
+                continue; // absent on this platform: nothing to pin
+            };
+            assert!(
+                read_roots.contains(&dir),
+                "{dir:?} missing from read roots: {read_roots:?}"
+            );
+            assert!(
+                !write_roots.contains(&dir),
+                "{dir:?} must never be a write root: {write_roots:?}"
+            );
+        }
     }
 
     #[test]
