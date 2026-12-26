@@ -242,6 +242,18 @@ pub fn trim(
     }
 }
 
+#[derive(Debug)]
+pub struct ContextBudgetExceeded {
+    pub estimated: usize,
+    pub budget: usize,
+}
+impl std::fmt::Display for ContextBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "context budget exceeded (~{} bytes estimated vs {} byte budget): split the task or read in slices", self.estimated, self.budget)
+    }
+}
+impl std::error::Error for ContextBudgetExceeded {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -629,15 +641,3 @@ mod tests {
         assert_eq!(messages[3].reasoning.as_deref(), Some(long.as_str()));
     }
 }
-
-#[derive(Debug)]
-pub struct ContextBudgetExceeded {
-    pub estimated: usize,
-    pub budget: usize,
-}
-impl std::fmt::Display for ContextBudgetExceeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "context budget exceeded (~{} bytes estimated vs {} byte budget): split the task or read in slices", self.estimated, self.budget)
-    }
-}
-impl std::error::Error for ContextBudgetExceeded {}
