@@ -18,6 +18,27 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Children denied network access run under
+      # `unshare --user --map-root-user --net --fork` (src/process.rs), and
+      # plugin hooks default to `network_access: false`. Ubuntu 23.10+ restricts
+      # unprivileged user namespaces through AppArmor, so the launcher cannot
+      # start the child and every sandboxed child fails closed (this is what
+      # made tests/hooks_acceptance.rs fail on the runner while passing on
+      # developer machines). Re-enable unprivileged user namespaces, and print
+      # the launcher state so a future runner change is visible in the log
+      # instead of surfacing as an unrelated test failure.
+      - name: Enable unprivileged user namespaces for the network sandbox
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          echo "unprivileged_userns_clone=$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo absent)"
+          echo "max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo absent)"
+          if unshare --user --map-root-user --net --fork -- /bin/true; then
+            echo "network sandbox launcher: OK"
+          else
+            echo "network sandbox launcher: FAILED (sandboxed children will fail closed)"
+          fi
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
