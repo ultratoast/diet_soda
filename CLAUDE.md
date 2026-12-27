@@ -11,7 +11,7 @@ the local toolchain used for the latest verification is 1.98.0.
 - Simple themed TUI: history, input, model, session USD spend.
 - Built-in, custom command and HTTP tools, MCP, runtime enable/disable.
 - Agent definitions, modes, isolated subagents, skills, website reading, plugin hooks.
-- Standalone workflows have exactly `title`, `author`, `steps`; steps have `model`, `prompt`, `mcps`, `hitl`; MCP references have `name`, `uuid`, `enabled`.
+- Standalone workflows have exactly `title`, `author`, `steps`; steps have `agent`, an optional `model`, `prompt`, `mcps`, `hitl`; MCP references have `name`, `uuid`, `enabled`.
 - Workflow HITL pauses AFTER executing a step, BEFORE advancing to the next. Tool approvals remain independent. No final-step gate when there is no next step.
 
 ## Implementation conventions
