@@ -563,7 +563,7 @@ impl Default for BuiltinTimeoutsConfig {
 pub fn default_agent_entries() -> Value {
     json!([
         {"name":"make","model":"openrouter:~deepseek/deepseek-flash-latest","prompt":"./prompts/make.md","can_edit":true,"hidden":false,"default":true,"tools":["read_file","glob","grep","write_file","shell","web_fetch","web_search","load_skill","delegate","delegate_parallel"]},
-        {"name":"plan","model":"openrouter:~anthropic/claude-haiku-latest","prompt":"./prompts/plan.md","can_edit":false,"hidden":true,"default":false,"tools":["read_file","glob","grep","shell","web_fetch","web_search","load_skill"]},
+        {"name":"plan","model":"openrouter:~deepseek/deepseek-flash-latest","prompt":"./prompts/plan.md","can_edit":false,"hidden":true,"default":false,"tools":["read_file","glob","grep","shell","web_fetch","web_search","load_skill"]},
         {"name":"elephant","model":"openrouter:~deepseek/deepseek-flash-latest","prompt":"./prompts/elephant.md","can_edit":true,"hidden":true,"default":false,"tools":["read_file","glob","grep","load_skill","delegate","delegate_parallel"]},
         {"name":"build","model":"openrouter:~openai/gpt-luna-latest","prompt":"./prompts/build.md","can_edit":true,"hidden":true,"default":false,"tools":["read_file","glob","grep","write_file","shell","load_skill"]},
         {"name":"code-review","model":"openrouter:qwen/qwen4-max","prompt":"./prompts/code-review.md","can_edit":false,"hidden":true,"default":false,"tools":["read_file","glob","grep","shell","load_skill","delegate","delegate_parallel"]},

@@ -196,7 +196,7 @@
     },
     {
       "name": "plan",
-      "model": "openrouter:~anthropic/claude-haiku-latest",
+      "model": "openrouter:~deepseek/deepseek-flash-latest",
       "prompt": "./prompts/plan.md",
       "can_edit": false,
       "hidden": true,

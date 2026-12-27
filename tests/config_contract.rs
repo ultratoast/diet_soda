@@ -56,7 +56,7 @@ fn default_agents_use_the_requested_models() {
     };
     let expected = [
         ("make", "openrouter:~deepseek/deepseek-flash-latest"),
-        ("plan", "openrouter:~anthropic/claude-haiku-latest"),
+        ("plan", "openrouter:~deepseek/deepseek-flash-latest"),
         ("elephant", "openrouter:~deepseek/deepseek-flash-latest"),
         ("build", "openrouter:~openai/gpt-luna-latest"),
         ("code-review", "openrouter:qwen/qwen4-max"),
