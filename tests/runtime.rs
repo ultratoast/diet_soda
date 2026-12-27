@@ -721,14 +721,14 @@ async fn workflow_hitl_is_after_step_and_never_after_final_step() {
         steps: vec![
             Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: "first {{input}}".into(),
                 mcps: vec![],
                 hitl: true,
             },
             Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: "second {{previous_result}}".into(),
                 mcps: vec![],
                 hitl: true,
@@ -801,14 +801,14 @@ async fn workflow_retry_and_skip_do_not_propagate_discarded_results() {
         steps: vec![
             Step {
                 agent: None,
-                model: "x".into(),
+                model: Some("x".into()),
                 prompt: "first".into(),
                 mcps: vec![],
                 hitl: true,
             },
             Step {
                 agent: None,
-                model: "x".into(),
+                model: Some("x".into()),
                 prompt: "previous={{previous_result}}".into(),
                 mcps: vec![],
                 hitl: false,
@@ -2042,14 +2042,14 @@ async fn workflow_hitl_wait_does_not_consume_next_step_conversation_budget() {
         steps: vec![
             Step {
                 agent: Some("short-lived".into()),
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: "first".into(),
                 mcps: vec![],
                 hitl: true,
             },
             Step {
                 agent: Some("short-lived".into()),
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: "second".into(),
                 mcps: vec![],
                 hitl: false,

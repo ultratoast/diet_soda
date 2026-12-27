@@ -59,12 +59,8 @@ fn prompt_files() -> Vec<(&'static str, &'static str)> {
         ("plan.md", include_str!("../examples/prompts/plan.md")),
         ("build.md", include_str!("../examples/prompts/build.md")),
         (
-            "code-review.md",
-            include_str!("../examples/prompts/code-review.md"),
-        ),
-        (
-            "plan-review.md",
-            include_str!("../examples/prompts/plan-review.md"),
+            "reviewer.md",
+            include_str!("../examples/prompts/reviewer.md"),
         ),
         ("debug.md", include_str!("../examples/prompts/debug.md")),
         (

@@ -10,8 +10,7 @@
       "hitl": true
     },
     {
-      "agent": "plan-review",
-      "model": "~anthropic/claude-sonnet-latest",
+      "agent": "reviewer",
       "prompt": "Review the proposed plan in {{previous_result}} for omissions, unsafe assumptions, sequencing errors, and missing tests. Return concrete corrections for the planner to incorporate.",
       "mcps": [],
       "hitl": false
@@ -31,8 +30,7 @@
       "hitl": true
     },
     {
-      "agent": "code-review",
-      "model": "qwen/qwen4-max",
+      "agent": "reviewer",
       "prompt": "Review the implementation and tests produced for {{input}}. Report correctness, security, regression, and test coverage findings. If changes are needed, state exact fixes for the implementation stage.",
       "mcps": [],
       "hitl": true

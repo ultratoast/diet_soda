@@ -123,7 +123,7 @@ async fn provider_tool_and_workflow_emit_their_hook_events_in_execution_order() 
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openrouter:openrouter/test".into(),
+            model: Some("openrouter:openrouter/test".into()),
             prompt: "Return the fixture result".into(),
             mcps: Vec::<McpReference>::new(),
             hitl: false,

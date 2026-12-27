@@ -229,6 +229,12 @@
     },
     {
       "name": "build",
+      "models": [
+        "openrouter:~openai/gpt-luna-latest",
+        "openrouter:~anthropic/claude-haiku-latest",
+        "openrouter:minimax/minimax-m4",
+        "openrouter:moonshotai/kimi-k3.2-flash"
+      ],
       "model": "openrouter:~openai/gpt-luna-latest",
       "prompt": "./prompts/build.md",
       "can_edit": true,
@@ -244,26 +250,14 @@
       ]
     },
     {
-      "name": "code-review",
-      "model": "openrouter:qwen/qwen4-max",
-      "prompt": "./prompts/code-review.md",
-      "can_edit": false,
-      "hidden": true,
-      "default": false,
-      "tools": [
-        "read_file",
-        "glob",
-        "grep",
-        "shell",
-        "load_skill",
-        "delegate",
-        "delegate_parallel"
-      ]
-    },
-    {
-      "name": "plan-review",
+      "name": "reviewer",
+      "models": [
+        "openrouter:~anthropic/claude-sonnet-latest",
+        "openrouter:~openai/gpt-sol-latest",
+        "openrouter:~google/gemini-helium-latest"
+      ],
       "model": "openrouter:~anthropic/claude-sonnet-latest",
-      "prompt": "./prompts/plan-review.md",
+      "prompt": "./prompts/reviewer.md",
       "can_edit": false,
       "hidden": true,
       "default": false,
@@ -273,7 +267,9 @@
         "grep",
         "shell",
         "web_fetch",
-        "load_skill"
+        "load_skill",
+        "delegate",
+        "delegate_parallel"
       ]
     },
     {

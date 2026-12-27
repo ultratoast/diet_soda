@@ -6,6 +6,9 @@ mod dispatch;
 mod failure;
 mod scope;
 
+#[cfg(test)]
+mod rotation;
+
 pub use budget::Budget;
 pub use dispatch::RegisteredTool;
 pub use scope::{intersect, Scope, Selection};
@@ -153,6 +156,15 @@ pub struct Engine {
     /// `list_models` stores `Some(limits)` for every catalog entry (limits may
     /// themselves be `None` when the catalog advertises none).
     discovered_limits: DiscoveryCache,
+    /// Per-agent model-rotation counters, keyed by agent name. The value is
+    /// the number of rotation-eligible runs started for that agent in this
+    /// Engine lineage; the next run uses `models[count % models.len()]`.
+    /// Shared by every clone (all `Arc`), so delegated children advance the
+    /// same sequence as their parent, and each `Engine::new` starts fresh at
+    /// option 1. Locked with a `std::sync::Mutex` whose critical section
+    /// contains no await, so the read-and-advance is atomic for concurrent
+    /// children and the lock is never held across an await.
+    rotation: Arc<std::sync::Mutex<HashMap<String, usize>>>,
 }
 
 struct SessionGrants {
@@ -189,6 +201,7 @@ impl Engine {
                 keys: HashSet::new(),
             })),
             discovered_limits: Arc::new(Mutex::new(HashMap::new())),
+            rotation: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -349,6 +362,12 @@ impl Engine {
         selection: Selection,
         cancel: CancellationToken,
     ) -> Result<String> {
+        // Model rotation: a top-level run without an explicit model picks the
+        // effective agent's next rotation option via `Selection.model`.
+        // Display-only scope builds never pass through `turn`, so they cannot
+        // burn rotation slots; delegated children rotate inside `scope`,
+        // where a parented scope marks a real run.
+        let selection = self.run_selection(&selection).await;
         let scope = self.scope(&selection, "main", None).await?;
         let mut history = self.session.lock().await.messages.clone();
         self.conversation(&scope, &mut history, input, &cancel)

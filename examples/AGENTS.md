@@ -36,7 +36,7 @@ criteria. Hidden from Tab cycling; dispatch it via `delegate` or workflow steps.
 ### `elephant`
 
 Long-running coordination agent that can dispatch its own `build`, `test-writer`,
-`test-runner`, `explorer`, `researcher`, `code-review`, `debug`, and `doc-writer`
+`test-runner`, `explorer`, `researcher`, `reviewer`, `debug`, and `doc-writer`
 subagents. Hidden.
 
 ### `build`
@@ -44,15 +44,16 @@ subagents. Hidden.
 Implementation agent. Makes the smallest coherent change to one file. Edits files.
 Leaf agent — does not dispatch subagents. Hidden.
 
-### `code-review`
+### `reviewer`
 
-Independent code reviewer. Prioritizes correctness, security, data loss,
-regressions. Reports findings ordered by severity with file references. Hidden.
-
-### `plan-review`
-
-Independent plan reviewer. Checks completeness, sequencing, assumptions, failure
-modes, testability. Hidden.
+Independent reviewer of either a plan or a diff, chosen by the brief.
+Read-only. Prioritizes correctness, security, data loss, and regressions in
+code, and completeness, sequencing, assumptions, failure modes, and
+testability in plans. Reports findings ordered by severity with file
+references. Its prompt has separate sections for reviewing a plan and for
+reviewing code. Its model rotates across `~anthropic/claude-sonnet-latest`,
+`~openai/gpt-sol-latest`, and `~google/gemini-helium-latest`, one per run.
+Hidden.
 
 ### `debug`
 

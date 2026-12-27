@@ -45,7 +45,7 @@ a unique `name`:
     {"name":"fast","provider":"openrouter","model":"openai/gpt-4.1-mini","max_tokens":4096}
   ],
   "agents": [
-    {"name":"plan","model":"openrouter:~anthropic/claude-haiku-latest","can_edit":false,"prompt":"./prompts/plan.md"},
+    {"name":"plan","model":"openrouter:~deepseek/deepseek-flash-latest","can_edit":false,"prompt":"./prompts/plan.md"},
     {"name":"make","default":true,"model":"openrouter:~deepseek/deepseek-flash-latest","prompt":"./prompts/make.md","can_edit":true},
   ],
   "tools": [
@@ -69,6 +69,20 @@ default; add `"shell"` to a child agent's explicit `tools` list if it needs it.
 The literal agent name `default` is reserved; mark one agent
 with `"default": true` instead — only one agent may be marked as the default, and
 it is used for a new top-level session when no agent is explicitly selected.
+
+### Agent model rotation
+
+An agent may list several models in an optional `models` array on its entry.
+Successive runs of that agent rotate through the entries in order: the first
+run uses the first entry, the next run the second, and the list wraps to the
+first entry after the last. `model` remains what the UI shows for the agent
+and the fallback. A per-run `model` override — for example a workflow step's
+`model` field — wins for that run and skips the rotation. This agent-level
+array is separate from the top-level `models` array of named model aliases.
+
+```json
+{"name":"build","model":"openrouter:~openai/gpt-luna-latest","models":["openrouter:~openai/gpt-luna-latest","openrouter:~anthropic/claude-haiku-latest","openrouter:minimax/minimax-m4","openrouter:moonshotai/kimi-k3.2-flash"],"prompt":"./prompts/build.md","can_edit":true}
+```
 
 The workspace is the default filesystem boundary. `write_file` rejects paths
 outside it, including traversal and symlink escapes. `read_file` asks for approval

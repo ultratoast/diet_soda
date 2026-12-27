@@ -59,8 +59,7 @@ fn default_agents_use_the_requested_models() {
         ("plan", "openrouter:~deepseek/deepseek-flash-latest"),
         ("elephant", "openrouter:~deepseek/deepseek-flash-latest"),
         ("build", "openrouter:~openai/gpt-luna-latest"),
-        ("code-review", "openrouter:qwen/qwen4-max"),
-        ("plan-review", "openrouter:~anthropic/claude-sonnet-latest"),
+        ("reviewer", "openrouter:~anthropic/claude-sonnet-latest"),
         ("debug", "openrouter:~openai/gpt-sol-latest"),
         ("researcher", "openrouter:~z-ai/glm-flash-latest"),
         ("explorer", "openrouter:~z-ai/glm-flash-latest"),
@@ -78,6 +77,82 @@ fn default_agents_use_the_requested_models() {
         example["agents"].as_array().unwrap(),
         &expected,
     );
+
+    // A rotation list is part of the shipped contract: exactly `build` and
+    // `reviewer` carry one, every other agent ships without, and the retired
+    // `code-review` / `plan-review` agents must not reappear in either source.
+    let build_rotation = [
+        "openrouter:~openai/gpt-luna-latest",
+        "openrouter:~anthropic/claude-haiku-latest",
+        "openrouter:minimax/minimax-m4",
+        "openrouter:moonshotai/kimi-k3.2-flash",
+    ];
+    let reviewer_rotation = [
+        "openrouter:~anthropic/claude-sonnet-latest",
+        "openrouter:~openai/gpt-sol-latest",
+        "openrouter:~google/gemini-helium-latest",
+    ];
+    let rotations =
+        |agents: &[serde_json::Value]| -> std::collections::BTreeMap<String, Vec<String>> {
+            let mut collected = std::collections::BTreeMap::new();
+            for agent in agents {
+                let name = agent["name"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("shipped agent entry is missing a name"))
+                    .to_owned();
+                let models = agent["models"].as_array().map_or_else(Vec::new, |values| {
+                    values
+                        .iter()
+                        .map(|value| {
+                            value
+                                .as_str()
+                                .unwrap_or_else(|| panic!("{name}: non-string entry in models"))
+                                .to_owned()
+                        })
+                        .collect()
+                });
+                collected.insert(name, models);
+            }
+            collected
+        };
+
+    for (source, agents) in [
+        (
+            "generated defaults",
+            generated.as_array().unwrap().as_slice(),
+        ),
+        (
+            "example config",
+            example["agents"].as_array().unwrap().as_slice(),
+        ),
+    ] {
+        let by_name = rotations(agents);
+        for retired in ["code-review", "plan-review"] {
+            assert!(
+                !by_name.contains_key(retired),
+                "{source}: retired agent {retired} must not ship"
+            );
+        }
+        for (name, expected_rotation) in [
+            ("build", &build_rotation[..]),
+            ("reviewer", &reviewer_rotation[..]),
+        ] {
+            let actual = by_name.get(name).map(Vec::as_slice).unwrap_or(&[]);
+            assert_eq!(
+                actual, expected_rotation,
+                "{source}: unexpected rotation list for {name}"
+            );
+        }
+        for (name, rotation) in &by_name {
+            if name == "build" || name == "reviewer" {
+                continue;
+            }
+            assert!(
+                rotation.is_empty(),
+                "{source}: agent {name} must not declare a rotation list, found {rotation:?}"
+            );
+        }
+    }
 }
 
 fn test_engine(mut config: Config, root: &std::path::Path) -> Engine {

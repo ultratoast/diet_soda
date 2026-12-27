@@ -62,14 +62,14 @@ async fn workflow_effort_override_is_rejected_before_any_step_model_request() {
         steps: vec![
             Step {
                 agent: None,
-                model: "supported".into(),
+                model: Some("supported".into()),
                 prompt: "first".into(),
                 mcps: vec![],
                 hitl: false,
             },
             Step {
                 agent: None,
-                model: "unsupported".into(),
+                model: Some("unsupported".into()),
                 prompt: "second".into(),
                 mcps: vec![],
                 hitl: false,
@@ -122,7 +122,7 @@ async fn workflow_mcp_uuid_mismatch_is_rejected_before_provider_or_tool_executio
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "must not run".into(),
             mcps: vec![McpReference {
                 name: "configured-mcp".into(),
@@ -173,7 +173,7 @@ fn workflow_mcp_matching_name_and_uuid_passes_validation() {
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "validation only".into(),
             mcps: vec![McpReference {
                 name: "configured-mcp".into(),
@@ -213,7 +213,7 @@ fn workflow_duplicate_mcp_reference_is_rejected() {
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "validation only".into(),
             mcps: vec![
                 McpReference {
@@ -330,7 +330,7 @@ async fn workflow_steps_use_selected_agent_scopes_and_outer_agent_fallback() {
         steps: vec![
             Step {
                 agent: Some("alpha".into()),
-                model: "alpha-model".into(),
+                model: Some("alpha-model".into()),
                 prompt: "alpha step".into(),
                 mcps: vec![diet_soda::workflow::McpReference {
                     name: "alpha-mcp".into(),
@@ -341,7 +341,7 @@ async fn workflow_steps_use_selected_agent_scopes_and_outer_agent_fallback() {
             },
             Step {
                 agent: None,
-                model: "beta-model".into(),
+                model: Some("beta-model".into()),
                 prompt: "beta step".into(),
                 mcps: vec![diet_soda::workflow::McpReference {
                     name: "beta-mcp".into(),
@@ -413,7 +413,7 @@ async fn workflow_unknown_step_agent_fails_before_step_one_request() {
         author: "test".into(),
         steps: vec![Step {
             agent: Some("does-not-exist".into()),
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "must not run".into(),
             mcps: vec![],
             hitl: false,
@@ -431,6 +431,150 @@ async fn workflow_unknown_step_agent_fails_before_step_one_request() {
     .unwrap_err();
     assert!(format!("{error:#}").contains("unknown agent"));
     assert_eq!(server.count.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Build a one-step workflow definition whose step omits `model`, exactly
+/// like the shipped workflow JSON: the step must parse and then run through
+/// the step agent's rotation instead of pinning a model.
+fn modelless_workflow_json() -> Value {
+    json!({
+        "title": "rotation workflow",
+        "author": "test",
+        "steps": [
+            {"agent": "rot", "prompt": "pass {{input}}", "mcps": [], "hitl": false}
+        ]
+    })
+}
+
+/// An agent whose non-empty `models` list rotates between two options.
+fn rotation_agent() -> AgentConfig {
+    AgentConfig {
+        model: Some("openrouter:rot-a".into()),
+        models: vec!["openrouter:rot-a".into(), "openrouter:rot-b".into()],
+        ..AgentConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn workflow_step_without_model_parses_and_rotates_through_agent_models() {
+    let mut server = server(vec![answer("first pass"), answer("second pass")]).await;
+    let tmp = tempdir().unwrap();
+    let mut config = config(&server.url, tmp.path());
+    config.agents.insert("rot".into(), rotation_agent());
+    let (engine, _) = engine(config);
+    let workflow: Workflow = serde_json::from_value(modelless_workflow_json()).unwrap();
+    assert!(workflow.steps[0].model.is_none());
+
+    // Two successive runs of the same model-less step pick different
+    // rotation options: option 1, then option 2.
+    let mut models = Vec::new();
+    for expected in ["first pass", "second pass"] {
+        let result = workflow::run(
+            &engine,
+            workflow.clone(),
+            "input".into(),
+            Selection::default(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, expected);
+        let request: Value =
+            serde_json::from_str(&server.requests.recv().await.unwrap().body).unwrap();
+        models.push(request["model"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(models, vec!["rot-a".to_string(), "rot-b".to_string()]);
+}
+
+#[tokio::test]
+async fn workflow_step_with_explicit_model_pins_it_and_does_not_advance_rotation() {
+    let mut server = server(vec![answer("pinned pass"), answer("rotated pass")]).await;
+    let tmp = tempdir().unwrap();
+    let mut config = config(&server.url, tmp.path());
+    config.agents.insert("rot".into(), rotation_agent());
+    let (engine, _) = engine(config);
+
+    // A step WITH a model pins it exactly as before and burns no rotation
+    // slot.
+    let pinned: Workflow = serde_json::from_value(json!({
+        "title": "pinned workflow",
+        "author": "test",
+        "steps": [
+            {"agent": "rot", "model": "openrouter:pinned", "prompt": "pass", "mcps": [], "hitl": false}
+        ]
+    }))
+    .unwrap();
+    let result = workflow::run(
+        &engine,
+        pinned,
+        "input".into(),
+        Selection::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, "pinned pass");
+    let request: Value = serde_json::from_str(&server.requests.recv().await.unwrap().body).unwrap();
+    assert_eq!(request["model"], "pinned");
+
+    // The next model-less run still starts at option 1: the pinned run did
+    // not advance the rotation counter.
+    let rotating: Workflow = serde_json::from_value(modelless_workflow_json()).unwrap();
+    let result = workflow::run(
+        &engine,
+        rotating,
+        "input".into(),
+        Selection::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, "rotated pass");
+    let request: Value = serde_json::from_str(&server.requests.recv().await.unwrap().body).unwrap();
+    assert_eq!(request["model"], "rot-a");
+}
+
+#[test]
+fn shipped_elephants_workflow_validates_with_optional_step_models() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = diet_soda::config::Config::load(&root.join("examples/config.json")).unwrap();
+    let workflow = Workflow::load(
+        &root.join("examples/workflows/elephants_and_goldfish.json"),
+        &config,
+    )
+    .unwrap();
+
+    // The two reviewer steps omit `model` so the reviewer rotation applies;
+    // every other step keeps its pinned model.
+    let reviewer_steps: Vec<&Step> = workflow
+        .steps
+        .iter()
+        .filter(|step| step.agent.as_deref() == Some("reviewer"))
+        .collect();
+    assert_eq!(reviewer_steps.len(), 2);
+    for step in &reviewer_steps {
+        assert!(step.model.is_none(), "reviewer step must omit `model`");
+    }
+    let pinned: Vec<&str> = workflow
+        .steps
+        .iter()
+        .filter_map(|step| step.model.as_deref())
+        .collect();
+    assert_eq!(
+        pinned,
+        [
+            "~anthropic/claude-haiku-latest",
+            "~anthropic/claude-haiku-latest",
+            "~deepseek/deepseek-flash-latest",
+            "~openai/gpt-sol-latest",
+        ]
+    );
+
+    // An omitted model round-trips as omitted: the `workflow_start` session
+    // record must not carry `"model": null` for model-less steps.
+    let round_trip = serde_json::to_value(&workflow).unwrap();
+    assert!(round_trip["steps"][1].get("model").is_none());
+    assert!(round_trip["steps"][0]["model"].is_string());
 }
 
 #[tokio::test]
