@@ -4,12 +4,11 @@
 //! different artwork. Idle shows the rest pose; processing shows the
 //! variant's animated cycle.
 //!
-//! Per-rotation helpers (`variant_index`, `variant_at`,
+//! Rotation helpers (`variant_index`, `variant_at`,
 //! `ROTATION_SECONDS`) remain pure so the renderer and tests can pin the
-//! sequence; the active renderer keeps the launch variant static for the
-//! session and disables rotation via `set_launch` / `current_variant` /
-//! `variant_dirty`. The helpers are still useful for tests and any future
-//! re-enabled rotation.
+//! sequence; the active renderer rotates to the next variant every
+//! `ROTATION_SECONDS` (900 s, 15 minutes), cycling in the fixed order
+//! Blob -> Cbear -> Fly Girl -> Blob.
 //!
 //! Every variant shares one six-row canvas: row 0 is padding above the artwork
 //! and each asset starts at row 1, so every variant has room to move its
@@ -222,7 +221,7 @@ fn cbear_animation(frame: usize, spec: &VariantSpec) -> [String; CANVAS_HEIGHT] 
 //
 // Source asset on canvas rows 1-5:
 //   row 1: "        Z"
-//   row 2: "  /\_/\Z"
+//   row 2: "  /\\_/\\Z"
 //   row 3: "()(_ _)"
 //   row 4: "()( ° )"
 //   row 5: "(_____)"

@@ -420,14 +420,20 @@ async fn read_only_shell_allows_safe_command_without_approval() {
 #[tokio::test]
 async fn read_only_shell_rejects_destructive_interpreter_outside_and_encoded() {
     let tmp = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    std::fs::write(outside.path().join("secret"), "data").unwrap();
+    // `/tmp` itself is an always-allowed access root (`default_access_roots`
+    // in src/tools.rs), so a tempdir under `/tmp` is INSIDE the allowed
+    // roots and cannot exercise the outside-path gate. Every outside fixture
+    // here must be a stable system path that exists on Linux and macOS and
+    // sits outside every access root; do not "simplify" these back into
+    // tempdir paths.
+    let outside_file = "/etc/hosts";
+    let outside_dir = "/etc";
     let root = tmp.path().join("root");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("file"), "data").unwrap();
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside_file, root.join("escape")).unwrap();
     }
     let mut config = Config {
         workspace: root.clone(),
@@ -455,13 +461,15 @@ async fn read_only_shell_rejects_destructive_interpreter_outside_and_encoded() {
         tools::shell_requires_approval(&config, "/usr/bin/base64", &["-d".into()], false,).unwrap()
     );
     // Outside-workspace path argument.
-    let outside_path = outside.path().join("secret").to_string_lossy().into_owned();
-    assert!(tools::shell_requires_approval(&config, "/bin/cat", &[outside_path], false,).unwrap());
+    assert!(
+        tools::shell_requires_approval(&config, "/bin/cat", &[outside_file.into()], false,)
+            .unwrap()
+    );
     // `--option=path` smuggling an outside path.
     assert!(tools::shell_requires_approval(
         &config,
         "/usr/bin/some-tool",
-        &[format!("--config={}", outside.path().display())],
+        &[format!("--config={outside_dir}")],
         false,
     )
     .unwrap());
@@ -483,12 +491,16 @@ async fn edit_scope_keeps_approval_flow_for_classified_shell() {
     // Editable agents must still receive the approval dialog for the same
     // classified call; the read-only rejection is the only added behaviour.
     let tmp = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
     let config = Config {
         workspace: tmp.path().into(),
         ..Config::default()
     };
-    let outside_path = outside.path().join("secret").to_string_lossy().into_owned();
+    // `/tmp` itself is an always-allowed access root (`default_access_roots`
+    // in src/tools.rs), so a tempdir-derived path under `/tmp` is INSIDE the
+    // allowed roots and cannot exercise the outside-path gate. `/etc/hosts`
+    // exists on Linux and macOS and sits outside every access root; do not
+    // "simplify" this back into a tempdir path.
+    let outside_path = "/etc/hosts".to_string();
     // Outside path: still flagged as approval-required (no standing grant).
     assert!(tools::shell_requires_approval(
         &config,
@@ -518,13 +530,13 @@ async fn outside_grant_only_suppresses_outside_reason_for_safe_commands() {
     // argv entry is an outside path and the agent has the standing grant.
     // `cat /outside/file` auto-runs; `unknown-tool /outside/file` asks.
     let tmp = tempfile::tempdir().unwrap();
-    let outside = tempfile::tempdir().unwrap();
-    let outside_path = outside
-        .path()
-        .join("data.txt")
-        .to_string_lossy()
-        .into_owned();
-    std::fs::write(&outside_path, "data").unwrap();
+    // `/tmp` itself is an always-allowed access root (`default_access_roots`
+    // in src/tools.rs), so a tempdir under `/tmp` is INSIDE the allowed
+    // roots and cannot exercise the outside-path gate. `/etc/hosts` exists
+    // on Linux and macOS and sits outside every access root; nothing
+    // executes here, so the fixture only needs to resolve outside the roots.
+    // Do not "simplify" this back into a tempdir path.
+    let outside_path = "/etc/hosts".to_string();
     let config = Config {
         workspace: tmp.path().into(),
         ..Config::default()
@@ -617,8 +629,14 @@ async fn outside_path_args_reject_symlink_escape() {
     let root = tmp.path().join("root");
     std::fs::create_dir(&root).unwrap();
     std::fs::write(root.join("inside.txt"), "inside").unwrap();
-    let outside = tmp.path().join("secret");
-    std::fs::write(&outside, "data").unwrap();
+    // `/tmp` itself is an always-allowed access root (`default_access_roots`
+    // in src/tools.rs), so a symlink target under the same `/tmp` tree
+    // resolves INSIDE the allowed roots and the escape is correctly not
+    // flagged. The target must live outside every access root; `/etc/hosts`
+    // exists on Linux and macOS. Do not "simplify" this back into a tempdir
+    // path.
+    #[cfg(unix)]
+    let outside = PathBuf::from("/etc/hosts");
     let config = Config {
         workspace: root.clone(),
         ..Config::default()
@@ -838,13 +856,21 @@ async fn gh_builtin_uses_configured_timeout_after_independent_readiness_probes()
 #[tokio::test]
 async fn shell_yes_persist_grants_same_command_family_for_session() {
     let mut server = server(vec![
+        // Fixture: `/usr/bin/ruby` is absent on typical Linux hosts, so the
+        // spawn failed with ENOENT and the tool result carried an error
+        // instead of `"stdout":"1"` (this failure is unrelated to the /tmp
+        // access roots). `/bin/sh` exists on both Linux and macOS, and
+        // `printf 1` emits exactly `1` with no trailing newline, matching
+        // the assertions below. `sh` remains interpreter-classified, so the
+        // first call still prompts and the persist-grant semantics under
+        // test are unchanged.
         tool_call(
             "shell",
-            json!({"command":"/usr/bin/ruby","args":["-e","print 1"]}),
+            json!({"command":"/bin/sh","args":["-c","printf 1"]}),
         ),
         tool_call(
             "shell",
-            json!({"command":"/usr/bin/ruby","args":["-e","print 1"]}),
+            json!({"command":"/bin/sh","args":["-c","printf 1"]}),
         ),
         answer("handled"),
     ])
@@ -2072,8 +2098,13 @@ async fn path_resolution_uses_workspace_for_relative_argv() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("root");
     std::fs::create_dir(&root).unwrap();
-    let outside = tmp.path().join("secret");
-    std::fs::write(&outside, "data").unwrap();
+    // `/tmp` itself is an always-allowed access root (`default_access_roots`
+    // in src/tools.rs), so a symlink target under the same `/tmp` tree
+    // resolves INSIDE the allowed roots and the escape is correctly not
+    // flagged. The target must live outside every access root; `/etc/hosts`
+    // exists on Linux and macOS. Do not "simplify" this back into a tempdir
+    // path.
+    let outside = PathBuf::from("/etc/hosts");
     #[cfg(unix)]
     {
         // Create a symlink under the workspace that targets an outside file.

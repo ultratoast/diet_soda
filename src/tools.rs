@@ -409,7 +409,7 @@ pub fn editor_policy_override(
             }
             upgrade_catchall_ask_to_allow(rule, "perl (can_edit)")
         }
-        name if matches!(name, "awk" | "gawk" | "mawk" | "nawk" | "original-awk") => {
+        "awk" | "gawk" | "mawk" | "nawk" | "original-awk" => {
             // Non-executing awk auto-runs for edit-capable scopes, like
             // non-executing sed. Writing to a file is fine here (editors may
             // write); anything that can execute a command keeps the rule so
@@ -1627,7 +1627,7 @@ fn invocation_is_script_driven(command: &str, args: &[String]) -> bool {
                 && arg[1..]
                     .chars()
                     .take_while(|ch| ch.is_ascii_alphanumeric())
-                    .any(|ch| ch.to_ascii_lowercase() == 'c')
+                    .any(|ch| ch.eq_ignore_ascii_case(&'c'))
         })
     {
         return true;
@@ -1912,7 +1912,7 @@ fn classify_safe_command(command: &str, args: &[String]) -> bool {
         "gh" => gh_args_are_read_only(&lower_args),
         "gws" => gws_args_are_read_only(&lower_args),
         "pup" => true,
-        name if matches!(name, "awk" | "gawk" | "mawk" | "nawk" | "original-awk") => {
+        "awk" | "gawk" | "mawk" | "nawk" | "original-awk" => {
             // Strict classifier branch for the awk family: a program that can
             // neither execute a command nor redirect output is a benign read
             // for every agent type; anything else (including an
@@ -1926,10 +1926,9 @@ fn classify_safe_command(command: &str, args: &[String]) -> bool {
 
 fn sort_args_are_read_only(args: &[String]) -> bool {
     !args.iter().any(|arg| {
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            if arg[1..].contains('o') {
-                return true;
-            }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 && arg[1..].contains('o')
+        {
+            return true;
         }
         let Some(long_name) = arg.strip_prefix("--") else {
             return false;
@@ -2006,10 +2005,12 @@ fn date_args_are_read_only(args: &[String]) -> bool {
 
 fn file_args_are_read_only(args: &[String]) -> bool {
     !args.iter().any(|arg| {
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            if arg[1..].chars().any(|c| matches!(c, 'C' | 'm' | 'M')) {
-                return true;
-            }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].chars().any(|c| matches!(c, 'C' | 'm' | 'M'))
+        {
+            return true;
         }
         arg.strip_prefix("--").is_some_and(|long| {
             let name = long.split('=').next().unwrap_or("");
@@ -2254,7 +2255,7 @@ fn cargo_args_are_read_only(args: &[String]) -> bool {
             ];
             following_positionals
                 .first()
-                .map_or(true, |name| BUILTIN_HELP.contains(name))
+                .is_none_or(|name| BUILTIN_HELP.contains(name))
         }
         // `tree` is intentionally not part of this query tier.
         _ => false,
@@ -3525,7 +3526,7 @@ fn command_read_status_in(
                 // forms such as `aws eks get-token`) asks or denies. Only a
                 // normalized path qualifies, so a PATH-shadowed or
                 // `./target/debug/...` binary cannot claim the whitelist.
-                !read_only && !(can_edit && dev_workflow_is_safe(command, args))
+                !(read_only || can_edit && dev_workflow_is_safe(command, args))
             } else {
                 // Testing/compilation/package-management forms run unprompted
                 // for edit-capable scopes. They execute repo/registry-controlled
@@ -4881,7 +4882,7 @@ async fn web_search_response(
     // results, so a tighter cap here does not shrink what the model sees —
     // it only fails normally sized pages. Floor the read at 1 MB; genuinely
     // enormous bodies still error below.
-    let read_cap = max_output_bytes.max(1_000_000).min(MAX_RESPONSE_BYTES);
+    let read_cap = max_output_bytes.clamp(1_000_000, MAX_RESPONSE_BYTES);
     let (bytes, truncated) = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("Cancelled"),
@@ -7166,7 +7167,7 @@ mod tests {
                 &config,
                 "shell",
                 "ls",
-                &[outside_path.clone()],
+                std::slice::from_ref(&outside_path),
                 false,
                 false
             )
@@ -7221,8 +7222,15 @@ mod tests {
             other => panic!("unexpected decision: {other:?}"),
         }
         assert_eq!(
-            command_read_status(&config, "shell", "ls", &[outside_path.clone()], true, false)
-                .unwrap(),
+            command_read_status(
+                &config,
+                "shell",
+                "ls",
+                std::slice::from_ref(&outside_path),
+                true,
+                false
+            )
+            .unwrap(),
             CmdDecision::PromptOutside
         );
         assert!(matches!(
@@ -7315,7 +7323,7 @@ mod tests {
                 &no_catch_all,
                 "shell",
                 "stat",
-                &[outside_path.clone()],
+                std::slice::from_ref(&outside_path),
                 false,
                 false
             )
@@ -7756,8 +7764,14 @@ mod tests {
     fn git_read_only_globals_outside_path_and_editors_unchanged() {
         let workspace = tempfile::tempdir().unwrap();
         let ws = workspace.path().to_string_lossy().into_owned();
-        let outside = tempfile::tempdir().unwrap();
-        let outside_path = outside.path().to_string_lossy().into_owned();
+        // `/tmp` itself is an always-allowed access root
+        // (`default_access_roots` canonicalizes and adds it for every
+        // agent), so a tempdir under `/tmp` is INSIDE the allowed roots and
+        // can never trip the outside-workspace gate. This fixture must stay
+        // a stable system directory outside every access root (/tmp, /dev,
+        // home, config dir, extra read roots, both Cargo homes) on Linux
+        // and macOS; do not "simplify" it back into a tempdir.
+        let outside_path = "/etc".to_string();
         let shipped_dir = tempfile::tempdir().unwrap();
         let shipped = Config {
             workspace: workspace.path().into(),
@@ -7829,8 +7843,14 @@ mod tests {
     fn git_read_only_globals_chained_relative_dash_c_cannot_escape() {
         let workspace = tempfile::tempdir().unwrap();
         let ws = workspace.path().to_string_lossy().into_owned();
-        let outside = tempfile::tempdir().unwrap();
-        let outside_path = outside.path().to_string_lossy().into_owned();
+        // `/tmp` itself is an always-allowed access root
+        // (`default_access_roots` canonicalizes and adds it for every
+        // agent), so a tempdir under `/tmp` is INSIDE the allowed roots and
+        // can never trip the outside-workspace gate. This fixture must stay
+        // a stable system directory outside every access root (/tmp, /dev,
+        // home, config dir, extra read roots, both Cargo homes) on Linux
+        // and macOS; do not "simplify" it back into a tempdir.
+        let outside_path = "/etc".to_string();
         let shipped_dir = tempfile::tempdir().unwrap();
         let shipped = Config {
             workspace: workspace.path().into(),
@@ -8201,9 +8221,8 @@ mod tests {
         // Query-tier forms remain classifier-safe even when the executable path
         // is non-normalized; dev-tier rescue itself requires normalized paths.
         assert_no_approval(&[seg("./cargo", &["--version"])], false);
-        for command in [seg("/tmp/y/cargo", &["publish"])] {
-            assert_denied(&[command]);
-        }
+        let command = seg("/tmp/y/cargo", &["publish"]);
+        assert_denied(&[command]);
         assert_no_approval(&[seg("./pwd", &[])], false);
 
         // Explicit asks are hard denials for read-only agents.
@@ -10049,8 +10068,14 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
         let config = catch_all_allow_config(&workspace, &config_dir);
-        let outside = tempfile::tempdir().unwrap();
-        let outside_path = outside.path().to_string_lossy().into_owned();
+        // `/tmp` itself is an always-allowed access root
+        // (`default_access_roots` canonicalizes and adds it for every
+        // agent), so a tempdir under `/tmp` is INSIDE the allowed roots and
+        // can never trip the outside-workspace gate. This fixture must stay
+        // a stable system directory outside every access root (/tmp, /dev,
+        // home, config dir, extra read roots, both Cargo homes) on Linux
+        // and macOS; do not "simplify" it back into a tempdir.
+        let outside_path = "/etc".to_string();
 
         for (command, args) in [
             ("python3", argv(&["x.py"])),
@@ -10825,9 +10850,14 @@ mod tests {
         let (_ws, _sd, _ad, shipped, ask) = perl_writer_both_policies();
 
         // An operand outside the workspace prompts outside, not runs.
-        let outside = tempfile::tempdir().unwrap();
-        let outside_file = outside.path().join("f.txt");
-        let outside_file = outside_file.to_string_lossy().into_owned();
+        // `/tmp` itself is an always-allowed access root
+        // (`default_access_roots`), so a tempdir-derived operand under
+        // `/tmp` is INSIDE the allowed roots and can never trip the outside
+        // gate. `/etc/hosts` exists on Linux and macOS and sits outside
+        // every access root; only the classifier runs here (perl never
+        // executes), so nothing writes to it. Do not "simplify" this back
+        // into a tempdir.
+        let outside_file = "/etc/hosts".to_string();
         let outside_args = argv(&["-pi", "-e", "s/a/b/", outside_file.as_str()]);
         for config in [&shipped, &ask] {
             assert_eq!(
@@ -10875,7 +10905,10 @@ mod tests {
             read_paths.iter().any(|path| path == "out.txt"),
             "{read_paths:?}"
         );
-        assert!(!read_paths.iter().any(|path| path == ""), "{read_paths:?}");
+        assert!(
+            !read_paths.iter().any(|path| path.is_empty()),
+            "{read_paths:?}"
+        );
 
         let unsafe_args = argv(&["-i.bak/x", "s/a/b/", "f"]);
         let scan = crate::sed_script::scan_sed_args(&unsafe_args);

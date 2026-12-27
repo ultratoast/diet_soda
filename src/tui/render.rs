@@ -63,6 +63,9 @@ pub(super) struct Renderer {
     /// `0` matches the default offset `0`, which keeps the blob sequence
     /// deterministic for tests.
     last_variant_index: usize,
+    /// Instant the TUI started, captured once by `set_launch`. `None` until
+    /// startup wires it, so `Default` stays deterministic for tests.
+    launch: Option<Instant>,
     /// Whether the last `advance` saw a busy run, so busy-end resets the frame.
     was_busy: bool,
     /// Animation frame index while processing. Reset to zero on busy-end.
@@ -636,20 +639,42 @@ impl Renderer {
         self.last_variant_index = self.variant_offset;
     }
 
-    /// Retained as a startup hook for the event loop; rotation is disabled,
-    /// so no launch timestamp is needed.
-    pub(super) fn set_launch(&mut self, _launch: Instant) {}
-
-    fn current_variant(&self, _now: Instant) -> KittyVariant {
-        // Keep the launch-selected kitty static; rotation is intentionally
-        // disabled so the header and artwork remain stable for the session.
-        kitty::variant_at(Duration::ZERO, self.variant_offset)
+    /// Called once by `mod.rs` at TUI startup with the process start instant.
+    /// Latches the index at zero elapsed so the first `variant_dirty` check
+    /// cannot fire a spurious redraw, and gives the rotation the same clock the
+    /// processing animation uses.
+    pub(super) fn set_launch(&mut self, launch: Instant) {
+        self.launch = Some(launch);
+        self.last_variant_index = kitty::variant_index(Duration::ZERO, self.variant_offset);
     }
 
-    /// Kitty rotation is disabled. Retain this hook so the event loop can keep
-    /// its existing dirty-check path without scheduling periodic redraws.
-    pub(super) fn variant_dirty(&mut self, _now: Instant) -> bool {
-        false
+    /// Time since launch. Zero until `set_launch` pins an instant, so the
+    /// `Default` renderer used by tests stays on its launch variant.
+    fn elapsed(&self, now: Instant) -> Duration {
+        self.launch
+            .map(|launch| now.saturating_duration_since(launch))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Variant for `now`: the launch variant for the first `ROTATION_SECONDS`
+    /// after launch, then the next variant at each boundary, cycling through
+    /// Blob -> Cbear -> Fly Girl. Elapsed time comes from the injected instant,
+    /// so tests can step time without sleeping.
+    fn current_variant(&self, now: Instant) -> KittyVariant {
+        kitty::variant_at(self.elapsed(now), self.variant_offset)
+    }
+
+    /// True exactly once per rotation boundary, when the variant index for
+    /// `now` differs from the last index reported. The event loop polls this on
+    /// the 40 ms tick, so a boundary schedules one redraw instead of a
+    /// continuous redraw.
+    pub(super) fn variant_dirty(&mut self, now: Instant) -> bool {
+        let index = kitty::variant_index(self.elapsed(now), self.variant_offset);
+        if index == self.last_variant_index {
+            return false;
+        }
+        self.last_variant_index = index;
+        true
     }
 
     /// Test-only accessor for the cached chat-entry lines. Used by the
@@ -954,7 +979,7 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) -> (Rect, Vec<bool>) {
             .len()
             .max(1);
         continues.push(false);
-        continues.extend(std::iter::repeat(true).take(n - 1));
+        continues.extend(std::iter::repeat_n(true, n - 1));
     }
     continues.resize(lines.len(), false);
     if app.input.text.starts_with('/') || app.input.text == ":q" {
@@ -1881,7 +1906,7 @@ fn draw_overlay(
             .len()
             .max(1);
         continues.push(false);
-        continues.extend(std::iter::repeat(true).take(n - 1));
+        continues.extend(std::iter::repeat_n(true, n - 1));
     }
     let lines = wrap_lines(md, regions[1].width as usize);
     continues.resize(lines.len(), false);
@@ -4382,15 +4407,33 @@ mod tests {
 
     #[test]
     fn idle_rotation_flags_a_redraw_only_at_900s_boundaries() {
-        // Offset 0: the renderer stays on Blob, Cbear, Fly Girl, Blob.
-        let mut renderer = Renderer::default();
+        // Offset 0: the renderer starts on Blob and steps to Cbear, Fly Girl,
+        // then wraps back to Blob at each 900 s boundary.
         let launch = Instant::now();
+        let mut renderer = Renderer::default();
         renderer.set_launch(launch);
+        assert!(!renderer.variant_dirty(launch));
         assert!(!renderer.variant_dirty(launch + Duration::from_secs(899)));
-        assert!(!renderer.variant_dirty(launch + Duration::from_secs(900)));
+        assert!(renderer.variant_dirty(launch + Duration::from_secs(900)));
+        assert!(!renderer.variant_dirty(launch + Duration::from_secs(901)));
         assert!(!renderer.variant_dirty(launch + Duration::from_secs(1799)));
-        assert!(!renderer.variant_dirty(launch + Duration::from_secs(1800)));
-        // Exactly one dirty transition per boundary across three cycles.
+        assert!(renderer.variant_dirty(launch + Duration::from_secs(1800)));
+        assert!(!renderer.variant_dirty(launch + Duration::from_secs(2699)));
+        assert!(renderer.variant_dirty(launch + Duration::from_secs(2700)));
+        assert_eq!(renderer.current_variant(launch), KittyVariant::Blob);
+        assert_eq!(
+            renderer.current_variant(launch + Duration::from_secs(900)),
+            KittyVariant::Cbear
+        );
+        assert_eq!(
+            renderer.current_variant(launch + Duration::from_secs(1800)),
+            KittyVariant::FlyGirl
+        );
+        assert_eq!(
+            renderer.current_variant(launch + Duration::from_secs(2700)),
+            KittyVariant::Blob
+        );
+        // Exactly one dirty transition per boundary across six cycles.
         let launch2 = Instant::now() + Duration::from_secs(60);
         let mut renderer = Renderer::default();
         renderer.set_launch(launch2);
@@ -4400,45 +4443,47 @@ mod tests {
                 flips += 1;
             }
         }
-        assert_eq!(flips, 0);
+        assert_eq!(flips, 5);
     }
 
     #[test]
     fn idle_rotation_uses_the_launch_offset_and_latches_no_spurious_event() {
-        // A fresh renderer's default offset is zero, and the initial index
-        // is already latched, so the very first variant_dirty call cannot
-        // fire a spurious redraw.
+        // A fresh renderer has no launch instant, so elapsed stays zero and
+        // the offset variant is already latched: no spurious redraw.
         let mut unset = Renderer::default();
         assert!(!unset.variant_dirty(Instant::now()));
         assert!(!unset.variant_dirty(Instant::now()));
-        // Setting a non-zero offset before launch shifts the initial variant
-        // to the offset (Cbear here) without ever reporting a dirty event at
-        // zero elapsed.
+        // Setting a non-zero offset before launch starts on that variant
+        // (Cbear here) without reporting a dirty event at zero elapsed.
         let mut offset_one = Renderer::default();
         offset_one.set_variant_offset(1);
         assert!(!offset_one.variant_dirty(Instant::now()));
         let launch = Instant::now();
         offset_one.set_launch(launch);
-        // Exactly one dirty transition per 900 s boundary, starting from
-        // the offset variant.
+        assert_eq!(offset_one.current_variant(launch), KittyVariant::Cbear);
         assert!(!offset_one.variant_dirty(launch + Duration::from_secs(899)));
-        assert!(!offset_one.variant_dirty(launch + Duration::from_secs(900)));
+        assert!(offset_one.variant_dirty(launch + Duration::from_secs(900)));
         assert!(!offset_one.variant_dirty(launch + Duration::from_secs(1799)));
-        assert!(!offset_one.variant_dirty(launch + Duration::from_secs(1800)));
+        assert!(offset_one.variant_dirty(launch + Duration::from_secs(1800)));
         assert!(!offset_one.variant_dirty(launch + Duration::from_secs(2699)));
-        assert!(!offset_one.variant_dirty(launch + Duration::from_secs(2700)));
+        assert!(offset_one.variant_dirty(launch + Duration::from_secs(2700)));
         // Offset 2 starts on Fly Girl; the sequence still rotates by one
         // every 900 s.
         let mut offset_two = Renderer::default();
         offset_two.set_variant_offset(2);
         let launch = Instant::now();
         offset_two.set_launch(launch);
+        assert_eq!(offset_two.current_variant(launch), KittyVariant::FlyGirl);
         assert!(!offset_two.variant_dirty(launch + Duration::from_secs(899)));
-        assert!(!offset_two.variant_dirty(launch + Duration::from_secs(900)));
+        assert!(offset_two.variant_dirty(launch + Duration::from_secs(900)));
+        assert_eq!(
+            offset_two.current_variant(launch + Duration::from_secs(900)),
+            KittyVariant::Blob
+        );
         assert!(!offset_two.variant_dirty(launch + Duration::from_secs(1799)));
-        assert!(!offset_two.variant_dirty(launch + Duration::from_secs(1800)));
+        assert!(offset_two.variant_dirty(launch + Duration::from_secs(1800)));
         assert!(!offset_two.variant_dirty(launch + Duration::from_secs(2699)));
-        assert!(!offset_two.variant_dirty(launch + Duration::from_secs(2700)));
+        assert!(offset_two.variant_dirty(launch + Duration::from_secs(2700)));
     }
 
     #[test]

@@ -3,16 +3,11 @@
 These are the configured agents. Hidden agents are still available to workflows
 and delegation but are not offered by the Tab agent switcher.
 
-### `chat`
-
-Visible conversational agent (default). Conversation, brainstorming, research, and
-creativity. Use `web_fetch`, `web_search`, and delegate to `researcher` for
-independent research. Does not edit files.
-
 ### `make`
 
-Visible technical planning and execution agent. Breaks work into small parallel
-steps dispatched to subagents. Delegates all edits. Can edit files.
+Visible technical planning and execution agent (the default). Breaks work into
+small parallel steps dispatched to subagents. Delegates all edits. Can edit
+files.
 
 ### `plan`
 

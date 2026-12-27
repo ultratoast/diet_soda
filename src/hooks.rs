@@ -33,6 +33,19 @@ pub async fn emit_lazy(
     emit(config, event, payload(), cancel).await
 }
 
+/// A short, single-line excerpt of a hook's stderr for failure messages. A hook
+/// that wrote nothing yields an empty string, so those messages keep their
+/// previous exact wording.
+fn stderr_snippet(stderr: &str) -> String {
+    stderr
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(300)
+        .collect()
+}
+
 pub async fn emit(
     config: &Config,
     event: &str,
@@ -64,7 +77,17 @@ pub async fn emit(
         .await
         .with_context(|| format!("Plugin hook {event}"))?;
         if result.exit_code != Some(0) {
-            bail!("Plugin hook {event} failed (exit {:?})", result.exit_code);
+            // Include the hook's own stderr: a bare exit code cannot distinguish
+            // a plugin that rejected the event from a network sandbox launcher
+            // that never started it.
+            let snippet = stderr_snippet(&result.stderr);
+            if snippet.is_empty() {
+                bail!("Plugin hook {event} failed (exit {:?})", result.exit_code);
+            }
+            bail!(
+                "Plugin hook {event} failed (exit {:?}): {snippet}",
+                result.exit_code
+            );
         }
         if !result.stdout.trim().is_empty() {
             let reply: Value = serde_json::from_str(&result.stdout)

@@ -55,7 +55,6 @@ fn companion_files() -> Vec<(&'static str, &'static str)> {
 /// references in the default agents resolve to real files.
 fn prompt_files() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("chat.md", include_str!("../examples/prompts/chat.md")),
         ("make.md", include_str!("../examples/prompts/make.md")),
         ("plan.md", include_str!("../examples/prompts/plan.md")),
         ("build.md", include_str!("../examples/prompts/build.md")),

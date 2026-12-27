@@ -1147,8 +1147,8 @@ serialized, and cancellation propagates through the child tree. Calls to a share
 MCP connection are serialized to preserve JSON-RPC state.
 
 Add `delegate`/`delegate_parallel` to an agent's `tools` allowlist when it should be
-able to dispatch children; the default agent has both. The example `coordinator`
-agent demonstrates this setup. Because children are never narrowed by their parent,
+able to dispatch children; the default `make` agent has both, as do `elephant`,
+`code-review`, and `debug`. Because children are never narrowed by their parent,
 a read-only agent that has `delegate` can still cause writes by delegating to an
 editing agent, so remove `delegate`/`delegate_parallel` from agents that must never
 write.
@@ -1156,9 +1156,9 @@ write.
 Every agent and subagent gets a 1000-turn model budget by default, hard-capped at
 1000 (`MAX_MODEL_TURNS`); an agent's `max_turns` setting is honored at every level
 and may lower the budget (higher values are clamped). This is a behavior change for
-top-level runs: they were previously unlimited and ignored `max_turns`, so example
-agents like `coordinator` (12), `researcher` (8), and `reviewer` (6) now stop at
-their configured counts in workflows and Tab-selected runs too. The legacy global
+top-level runs: they were previously unlimited and ignored `max_turns`, so an agent
+that sets `max_turns` now stops at its configured count in workflows and
+Tab-selected runs too. The legacy global
 `max_turns` setting (default 1000) remains accepted but does not limit agents.
 `max_subagent_depth` defaults to 50 (hard cap 100; a ceiling, not a recommended
 value, since deep or wide delegation trees multiply cost). Agent runs default to

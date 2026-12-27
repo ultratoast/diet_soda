@@ -281,9 +281,9 @@ examples/config.json exercises the main configuration shapes.
 
 ### MCP hardening
 - Per-server connect gates serialize concurrent connects per name without
-  global serialization; different servers connect in parallel. `stop` takes the
-  same gate so an in-flight connect cannot resurrect a stopped server, and a
-  shutdown flag rejects new connects while full shutdown runs.
+  global serialization; different servers connect in parallel. `stop` takes
+  the same gate so an in-flight connect cannot resurrect a stopped server, and
+  a shutdown flag rejects new connects while full shutdown runs.
 - Failed connects are negative-cached for five seconds so concurrent callers
   share one error instead of racing to respawn; cancellation during connect is
   never cached, and explicit stop/restart clears the cache. Shutdown stops all
@@ -429,10 +429,10 @@ examples/config.json exercises the main configuration shapes.
 - Three glyph variants (Blob, Cbear, Fly Girl) share one six-row canvas whose
   idle rest pose keeps row 0 empty (animated Fly Girl frames may paint row 0;
   see header geometry above). The launch variant is picked once per TUI session
-  from a UUID-derived offset and stays fixed for the whole session; rotation
-  is disabled at runtime (the pure `ROTATION_SECONDS` helper remains for
-  tests). Idle always shows the rest pose; the variant's animated cycle runs
-  only while a run is active. Theme colors follow the active palette.
+  from a UUID-derived offset and rotates to the next variant every 900 s
+  (15 minutes), cycling in the fixed order Blob -> Cbear -> Fly Girl -> Blob.
+  Idle always shows the rest pose; the variant's animated cycle runs only
+  while a run is active. Theme colors follow the active palette.
 
 ## Session continuity
 Project context was restored from `~/Code/session-ses_f492.md` (the earlier
@@ -1214,3 +1214,12 @@ debug-log items still stand.
 - `--init` now emits `max_context_tokens` / `max_output_tokens` in the
   generated `config.json` and omits `model.max_tokens` (the globals plus
   optional per-model overrides replace it).
+
+## Session Notes (2026-12-26): default agent models retargeted; kitty rotation finished
+
+- **Agent defaults** (`src/config.rs` `default_agent_entries()`, mirrored in `examples/config.json`, pinned by `tests/config_contract.rs`): the `chat` agent was removed; `make` is now the only visible agent and carries `default: true`. Models retargeted: `make`/`elephant` -> `openrouter:~deepseek/deepseek-flash-latest`; `build` -> `openrouter:~openai/gpt-luna-latest`; `code-review` -> `openrouter:qwen/qwen4-max`; `plan-review` -> `openrouter:~anthropic/claude-sonnet-latest`; `debug` -> `openrouter:~openai/gpt-sol-latest`; `researcher`/`explorer`/`test-runner` -> `openrouter:~z-ai/glm-flash-latest`; `test-writer` -> `openrouter:~openai/gpt-luna-latest`; `doc-writer` -> `openrouter:~z-ai/glm-flash-latest`. `plan` keeps `openrouter:~anthropic/claude-haiku-latest`.
+- **Contract test:** `default_agents_use_the_requested_models` now compares both sources against one shared 12-entry expectation list, and `shipped_default_agents_hide_every_non_default_agent` expects only `make` unhidden.
+- **Docs and examples aligned:** `examples/AGENTS.md` drops the `chat` catalog section; `README.md` no longer cites the removed example `coordinator` agent; `examples/CONFIGURATION.md` shows `make` as the default agent; `examples/workflows/elephants_and_goldfish.json` step models follow the new agent models.
+- **Kitty rotation finished** (`src/tui/render.rs`): `Renderer` gained `launch: Option<Instant>`; `set_launch` latches the starting index and `current_variant`/`variant_dirty` derive the variant from elapsed time, so the header rotates Blob -> Cbear -> Fly Girl every `ROTATION_SECONDS` (900 s) and the 40 ms tick redraws once per boundary. This replaces the stubs that disabled rotation and the two tests that asserted the disabled behavior.
+- **Known red outside this change set:** `cargo test --locked` still fails 4 `tools::tests::*` and 6 `tests/security.rs` bash-policy/path-resolution tests (reproduced with the pre-change config files and with a redirected `HOME`, so unrelated to this work), and `cargo clippy --locked --all-targets -- -D warnings` reports 23 pre-existing lints, none in the regions this change set touched.
+- **Verification:** `cargo fmt --check` clean; `cargo test --locked --test config_contract` 7/7; `cargo test --locked --lib -- tui::render::tests::` 93 passed; `--config examples/config.json --validate-workflow` passes for `research-report` and `mcp-demo`.

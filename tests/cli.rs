@@ -548,7 +548,6 @@ fn concurrent_first_run_auto_initializes_exactly_once() {
     assert!(directory.join("CONFIGURATION.md").is_file());
     assert!(directory.join("QUEUE_AND_ACCESS.md").is_file());
     for name in [
-        "chat.md",
         "make.md",
         "plan.md",
         "build.md",
@@ -744,7 +743,6 @@ fn auto_init_creates_private_tree_and_preserves_existing_broad_modes() {
         }
     }
     for name in [
-        "chat.md",
         "make.md",
         "plan.md",
         "build.md",

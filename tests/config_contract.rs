@@ -24,7 +24,7 @@ fn shipped_default_agents_hide_every_non_default_agent() {
     ] {
         for agent in agents {
             let name = agent["name"].as_str().unwrap();
-            let expected_hidden = !matches!(name, "chat" | "make");
+            let expected_hidden = name != "make";
             assert_eq!(
                 agent["hidden"].as_bool(),
                 Some(expected_hidden),
@@ -54,30 +54,29 @@ fn default_agents_use_the_requested_models() {
             );
         }
     };
+    let expected = [
+        ("make", "openrouter:~deepseek/deepseek-flash-latest"),
+        ("plan", "openrouter:~anthropic/claude-haiku-latest"),
+        ("elephant", "openrouter:~deepseek/deepseek-flash-latest"),
+        ("build", "openrouter:~openai/gpt-luna-latest"),
+        ("code-review", "openrouter:qwen/qwen4-max"),
+        ("plan-review", "openrouter:~anthropic/claude-sonnet-latest"),
+        ("debug", "openrouter:~openai/gpt-sol-latest"),
+        ("researcher", "openrouter:~z-ai/glm-flash-latest"),
+        ("explorer", "openrouter:~z-ai/glm-flash-latest"),
+        ("test-runner", "openrouter:~z-ai/glm-flash-latest"),
+        ("test-writer", "openrouter:~openai/gpt-luna-latest"),
+        ("doc-writer", "openrouter:~z-ai/glm-flash-latest"),
+    ];
     assert_models(
         "generated defaults",
         generated.as_array().unwrap(),
-        &[
-            ("chat", "openrouter:~anthropic/claude-haiku-latest"),
-            ("make", "openrouter:deepseek/deepseek-v4.1-flash"),
-            ("plan", "openrouter:~anthropic/claude-haiku-latest"),
-            ("build", "openrouter:xiaomi/mimo-v2.6-flash"),
-            ("elephant", "openrouter:deepseek/deepseek-v4.1-flash"),
-            ("code-review", "openrouter:qwen/qwen3.8-max-0902"),
-            ("plan-review", "openrouter:anthropic/claude-sonnet-5-5"),
-        ],
+        &expected,
     );
     assert_models(
         "example config",
         example["agents"].as_array().unwrap(),
-        &[
-            ("chat", "openrouter:~anthropic/claude-haiku-latest"),
-            ("make", "openrouter:deepseek/deepseek-v4.1-flash"),
-            ("plan", "openrouter:~anthropic/claude-haiku-latest"),
-            ("elephant", "openrouter:deepseek/deepseek-v4.1-flash"),
-            ("code-review", "openrouter:qwen/qwen3.8-max-0902"),
-            ("plan-review", "openrouter:anthropic/claude-sonnet-5.5"),
-        ],
+        &expected,
     );
 }
 

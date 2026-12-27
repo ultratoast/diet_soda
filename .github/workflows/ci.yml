@@ -1,6 +1,14 @@
 name: Rust
 
-on: [push, pull_request]
+# Feature branches are covered by the pull_request event; matching pushes too
+# would run the whole matrix twice per commit. That duplication also makes two
+# macOS jobs compete for a single runner, and the loser is cancelled - leaving a
+# cancelled `macos-network-sandbox` check on every commit.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
 
 permissions:
   contents: read
@@ -18,13 +26,39 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Children denied network access run under
+      # `unshare --user --map-root-user --net --fork` (src/process.rs), and
+      # plugin hooks default to `network_access: false`. Ubuntu 23.10+ restricts
+      # unprivileged user namespaces through AppArmor, so the launcher cannot
+      # start the child and every sandboxed child fails closed (this is what
+      # made tests/hooks_acceptance.rs fail on the runner while passing on
+      # developer machines). Re-enable unprivileged user namespaces, and print
+      # the launcher state so a future runner change is visible in the log
+      # instead of surfacing as an unrelated test failure.
+      - name: Enable unprivileged user namespaces for the network sandbox
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)"
+          echo "unprivileged_userns_clone=$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo absent)"
+          echo "max_user_namespaces=$(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo absent)"
+          if unshare --user --map-root-user --net --fork -- /bin/true; then
+            echo "network sandbox launcher: OK"
+          else
+            echo "network sandbox launcher: FAILED (sandboxed children will fail closed)"
+          fi
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
 
 
   macos-network-sandbox:
-    runs-on: macos-14
+    # GitHub retired the macOS 14 runner image on 2026-11-02; jobs labelled
+    # `macos-14` are no longer assigned a runner and are cancelled within a
+    # second with zero steps. See
+    # https://github.blog/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/
+    # Do not lower this back to macos-14.
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

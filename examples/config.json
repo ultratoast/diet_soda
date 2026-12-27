@@ -175,12 +175,132 @@
   },
   "agents": [
     {
-      "name": "chat",
-      "model": "openrouter:~anthropic/claude-haiku-latest",
-      "prompt": "./prompts/chat.md",
-      "can_edit": false,
+      "name": "make",
+      "model": "openrouter:~deepseek/deepseek-flash-latest",
+      "prompt": "./prompts/make.md",
+      "can_edit": true,
       "hidden": false,
       "default": true,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "write_file",
+        "shell",
+        "web_fetch",
+        "web_search",
+        "load_skill",
+        "delegate",
+        "delegate_parallel"
+      ]
+    },
+    {
+      "name": "plan",
+      "model": "openrouter:~anthropic/claude-haiku-latest",
+      "prompt": "./prompts/plan.md",
+      "can_edit": false,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "shell",
+        "web_fetch",
+        "web_search",
+        "load_skill"
+      ]
+    },
+    {
+      "name": "elephant",
+      "model": "openrouter:~deepseek/deepseek-flash-latest",
+      "prompt": "./prompts/elephant.md",
+      "can_edit": true,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "load_skill",
+        "delegate",
+        "delegate_parallel"
+      ]
+    },
+    {
+      "name": "build",
+      "model": "openrouter:~openai/gpt-luna-latest",
+      "prompt": "./prompts/build.md",
+      "can_edit": true,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "write_file",
+        "shell",
+        "load_skill"
+      ]
+    },
+    {
+      "name": "code-review",
+      "model": "openrouter:qwen/qwen4-max",
+      "prompt": "./prompts/code-review.md",
+      "can_edit": false,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "shell",
+        "load_skill",
+        "delegate",
+        "delegate_parallel"
+      ]
+    },
+    {
+      "name": "plan-review",
+      "model": "openrouter:~anthropic/claude-sonnet-latest",
+      "prompt": "./prompts/plan-review.md",
+      "can_edit": false,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "shell",
+        "web_fetch",
+        "load_skill"
+      ]
+    },
+    {
+      "name": "debug",
+      "model": "openrouter:~openai/gpt-sol-latest",
+      "prompt": "./prompts/debug.md",
+      "can_edit": true,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "write_file",
+        "shell",
+        "load_skill",
+        "delegate",
+        "delegate_parallel"
+      ]
+    },
+    {
+      "name": "researcher",
+      "model": "openrouter:~z-ai/glm-flash-latest",
+      "prompt": "./prompts/research.md",
+      "can_edit": false,
+      "hidden": true,
+      "default": false,
       "tools": [
         "web_fetch",
         "web_search",
@@ -191,127 +311,63 @@
       ]
     },
     {
-      "name": "make",
-      "model": "openrouter:deepseek/deepseek-v4.1-flash",
-      "prompt": "./prompts/make.md",
-      "can_edit": true,
-      "hidden": false,
+      "name": "explorer",
+      "model": "openrouter:~z-ai/glm-flash-latest",
+      "prompt": "./prompts/explore.md",
+      "can_edit": false,
+      "hidden": true,
       "default": false,
       "tools": [
-        "load_skill",
-        "delegate",
-        "delegate_parallel"
-      ]
-    },
-    {
-      "name": "coordinator",
-      "can_edit": false,
-      "hidden": true,
-      "model": "fast",
-      "prompt": "Break complex work into independent tasks when useful. Dispatch researcher and reviewer agents in parallel at your discretion, then synthesize their results.",
-      "tools": [
-        "delegate",
-        "delegate_parallel",
         "read_file",
         "glob",
         "grep",
-        "load_skill"
-      ],
-      "max_turns": 1000
-    },
-    {
-      "name": "researcher",
-      "can_edit": false,
-      "hidden": true,
-      "model": "fast",
-      "prompt": "Research the requested topic. Fetch source websites and cite URLs. State uncertainties.",
-      "tools": [
-        "web_fetch",
-        "read_file",
-        "glob",
-        "grep",
-        "load_skill"
-      ],
-      "mcp_servers": [],
-      "skills": [
-        "summarize"
-      ],
-      "max_turns": 1000,
-      "timeout_seconds": 300,
-      "modes": {
-        "web_only": {
-          "prompt": "Use only online sources.",
-          "tools": [
-            "web_fetch",
-            "load_skill"
-          ]
-        },
-        "offline": {
-          "prompt": "Work from the provided material and local files only.",
-          "tools": [
-            "read_file",
-            "load_skill"
-          ]
-        }
-      }
-    },
-    {
-      "name": "plan",
-      "model": "openrouter:~anthropic/claude-haiku-latest",
-      "prompt": "./prompts/plan.md",
-      "hidden": true,
-      "can_edit": false
-    },
-    {
-      "name": "plan-review",
-      "model": "openrouter:anthropic/claude-sonnet-5.5",
-      "prompt": "./prompts/plan-review.md",
-      "hidden": true,
-      "can_edit": false
-    },
-    {
-      "name": "elephant",
-      "model": "openrouter:deepseek/deepseek-v4.1-flash",
-      "prompt": "./prompts/elephant.md",
-      "hidden": true,
-      "can_edit": true,
-      "tools": [
-        "read_file",
-        "glob",
-        "grep",
-        "delegate",
-        "delegate_parallel",
-        "load_skill"
-      ]
-    },
-    {
-      "name": "code-review",
-      "model": "openrouter:qwen/qwen3.8-max-0902",
-      "prompt": "./prompts/code-review.md",
-      "hidden": true,
-      "can_edit": false,
-      "tools": [
         "shell",
-	"read_file",
-        "glob",
-        "grep",
         "load_skill"
       ]
     },
     {
-      "name": "debug",
-      "prompt": "./prompts/debug.md",
+      "name": "test-runner",
+      "model": "openrouter:~z-ai/glm-flash-latest",
+      "prompt": "./prompts/test-runner.md",
+      "can_edit": false,
       "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "shell",
+        "load_skill"
+      ]
+    },
+    {
+      "name": "test-writer",
+      "model": "openrouter:~openai/gpt-luna-latest",
+      "prompt": "./prompts/test-writer.md",
       "can_edit": true,
-      "model": "openrouter:openai/gpt-6-luna",
+      "hidden": true,
+      "default": false,
       "tools": [
         "read_file",
         "glob",
         "grep",
         "write_file",
         "shell",
-        "delegate",
-        "delegate_parallel",
+        "load_skill"
+      ]
+    },
+    {
+      "name": "doc-writer",
+      "model": "openrouter:~z-ai/glm-flash-latest",
+      "prompt": "./prompts/general-purpose.md",
+      "can_edit": true,
+      "hidden": true,
+      "default": false,
+      "tools": [
+        "read_file",
+        "glob",
+        "grep",
+        "write_file",
         "load_skill"
       ]
     }

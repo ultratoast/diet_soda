@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(w("bash", &["-c", "bash -c ls"]), Wrapped::Unparseable);
         assert_eq!(w("bash", &["-c", "echo a\\\nb"]), Wrapped::Unparseable);
         assert_eq!(
-            w("bash", &["-c", &format!("{}", "x".repeat(5000))]),
+            w("bash", &["-c", "x".repeat(5000).as_str()]),
             Wrapped::Unparseable
         );
         let seventeen = (1..=17)
