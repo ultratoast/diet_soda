@@ -52,6 +52,13 @@
     "git reflog delete*": "ask",
     "git update-ref*": "ask",
     "git worktree remove*": "ask",
+    "git remote remove*": "ask",
+    "git remote rm*": "ask",
+    "gh repo delete*": "ask",
+    "gh repo archive*": "ask",
+    "gh release delete*": "ask",
+    "gh api *DELETE*": "ask",
+    "gh api *-X DELETE*": "ask",
     "svn*": "ask",
     "hg*": "ask",
     "hub*": "ask",
@@ -131,9 +138,9 @@
     "git * --textconv*": "deny",
     "git * --filters*": "deny",
     "git * --open-files-in-pager*": "deny",
-    "git push --force*": "deny",
-    "git push * --force*": "deny",
-    "git push * -f*": "deny",
-    "git push -f*": "deny"
+    "git push --force*": "ask",
+    "git push * --force*": "ask",
+    "git push * -f*": "ask",
+    "git push -f*": "ask"
   }
 }

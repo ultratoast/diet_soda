@@ -54,6 +54,25 @@ impl Engine {
         context: &str,
         parent: Option<&Scope>,
     ) -> Result<Scope> {
+        // Model rotation for delegated child runs. `scope` is also built to
+        // merely resolve an agent for display (pickers, status-bar labels,
+        // `/compact`, session-resume validation, workflow preflight,
+        // `list_tools`), and those builds must not burn rotation slots. The
+        // only caller that passes `Some(parent)` is
+        // `Engine::delegate_with_lifecycle`, which always proceeds to a real
+        // child conversation, so parented scopes are exactly the delegated
+        // runs. Top-level runs rotate in `Engine::turn` instead, and an
+        // explicit `Selection.model` (a user-selected model or a workflow
+        // step's pinned `model`) skips rotation entirely. Workflow steps
+        // WITHOUT a pinned model rotate through `Engine::run_selection`
+        // before their unparented step scope is built, so this function
+        // never advances the counter for them either.
+        let mut selection = selection.clone();
+        if parent.is_some() {
+            if let Some(rotated) = self.rotation_model(&selection).await {
+                selection.model = Some(rotated);
+            }
+        }
         let config = self.config.read().await.clone();
         let default_agent = config.default_agent_name();
         let agent_name = selection.agent.as_ref().or(default_agent.as_ref());
@@ -133,8 +152,8 @@ impl Engine {
             // `activity_id`: a child conversation chains its own budget to the
             // parent's so pausing it freezes the ancestor deadline. Top-level
             // scopes leave this `None` and `Engine::conversation` installs the
-            // root budget. The field is orthogonal to permission narrowing, so
-            // `intersect` does not touch it.
+            // root budget. The field is orthogonal to permission narrowing,
+            // so `intersect` does not touch it.
             budget: parent.and_then(|p| p.budget.clone()),
         };
         if let Some(parent) = parent {
@@ -154,6 +173,62 @@ impl Engine {
             // Children run in their own scope: tools, MCPs, can_edit and allow_outside_workspace come only from the child's agent config and are never narrowed by the parent. Depth, budget and activity id are still inherited.
         }
         Ok(scope)
+    }
+
+    /// Resolve the selection an actual run executes with: when the caller did
+    /// not explicitly choose a model and the effective agent configures a
+    /// non-empty `models` rotation, inject the next rotated model into
+    /// `Selection.model`. `Engine::turn` routes every top-level run through
+    /// this before building its scope, and a workflow step without a pinned
+    /// `model` routes through it before its step scope is built, so such
+    /// steps rotate exactly like top-level runs. Resolution-only scope builds
+    /// (display, workflow preflight) must never call it: advancing the
+    /// counter there would burn rotation slots without running anything.
+    pub async fn run_selection(&self, selection: &Selection) -> Selection {
+        let mut selection = selection.clone();
+        if let Some(rotated) = self.rotation_model(&selection).await {
+            selection.model = Some(rotated);
+        }
+        selection
+    }
+
+    /// Pick the effective agent's next rotation model and advance its
+    /// per-Engine counter, or return `None` without advancing when rotation
+    /// does not apply: the caller already chose `Selection.model`, no agent
+    /// resolves (neither `Selection.agent` nor a configured default), or the
+    /// agent's `models` list is empty.
+    ///
+    /// The read-and-advance happens inside one `std::sync::Mutex` critical
+    /// section that contains no await, so it is atomic with respect to
+    /// concurrent runs: two children started at once (e.g. by
+    /// `delegate_parallel`) can never observe the same count. The counter is
+    /// keyed by agent name and shared by every `Engine` clone (all `Arc`),
+    /// so delegated children advance the same sequence as their parent; each
+    /// `Engine::new` starts fresh at option 1.
+    async fn rotation_model(&self, selection: &Selection) -> Option<String> {
+        if selection.model.is_some() {
+            return None;
+        }
+        let (agent_name, models) = {
+            let config = self.config.read().await;
+            let agent_name = selection
+                .agent
+                .clone()
+                .or_else(|| config.default_agent_name())?;
+            let models = config.agents.get(&agent_name)?.models.clone();
+            if models.is_empty() {
+                return None;
+            }
+            (agent_name, models)
+        };
+        let mut counters = self
+            .rotation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counters.entry(agent_name).or_insert(0);
+        let model = models[*count % models.len()].clone();
+        *count += 1;
+        Some(model)
     }
 }
 

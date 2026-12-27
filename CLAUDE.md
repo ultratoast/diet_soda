@@ -11,7 +11,7 @@ the local toolchain used for the latest verification is 1.98.0.
 - Simple themed TUI: history, input, model, session USD spend.
 - Built-in, custom command and HTTP tools, MCP, runtime enable/disable.
 - Agent definitions, modes, isolated subagents, skills, website reading, plugin hooks.
-- Standalone workflows have exactly `title`, `author`, `steps`; steps have `model`, `prompt`, `mcps`, `hitl`; MCP references have `name`, `uuid`, `enabled`.
+- Standalone workflows have exactly `title`, `author`, `steps`; steps have `agent`, an optional `model`, `prompt`, `mcps`, `hitl`; MCP references have `name`, `uuid`, `enabled`.
 - Workflow HITL pauses AFTER executing a step, BEFORE advancing to the next. Tool approvals remain independent. No final-step gate when there is no next step.
 
 ## Implementation conventions
@@ -1223,3 +1223,20 @@ debug-log items still stand.
 - **Kitty rotation finished** (`src/tui/render.rs`): `Renderer` gained `launch: Option<Instant>`; `set_launch` latches the starting index and `current_variant`/`variant_dirty` derive the variant from elapsed time, so the header rotates Blob -> Cbear -> Fly Girl every `ROTATION_SECONDS` (900 s) and the 40 ms tick redraws once per boundary. This replaces the stubs that disabled rotation and the two tests that asserted the disabled behavior.
 - **Known red outside this change set:** `cargo test --locked` still fails 4 `tools::tests::*` and 6 `tests/security.rs` bash-policy/path-resolution tests (reproduced with the pre-change config files and with a redirected `HOME`, so unrelated to this work), and `cargo clippy --locked --all-targets -- -D warnings` reports 23 pre-existing lints, none in the regions this change set touched.
 - **Verification:** `cargo fmt --check` clean; `cargo test --locked --test config_contract` 7/7; `cargo test --locked --lib -- tui::render::tests::` 93 passed; `--config examples/config.json --validate-workflow` passes for `research-report` and `mcp-demo`.
+
+## Session Notes (2026-12-26, later): CI scope and release intent
+
+- **Removed from CI:** the `macos-network-sandbox` job in `.github/workflows/ci.yml`. It ran on every push and could never obtain a runner on this repository - with the retired `macos-14` label it was cancelled one second after start, and after retargeting to `macos-15` it queued for many minutes and was cancelled with zero steps and no runner assigned. `tests/network_sandbox.rs` remains in the repository for a local or macOS checkout. This is a deliberate loss of coverage, not a defect fix: macOS `sandbox-exec` behaviour is no longer exercised in CI.
+- **Maintainer intent to implement:** when a pull request is merged into `main`, build the release matrix and PUBLISH the release on the origin repository. Current behaviour is that `release.yml` runs on every push to `main` and on `v*` tags, builds the three-target matrix, and publishes only for a tag or a manual `workflow_dispatch` - so every push to `main` builds binaries and posts nothing. A matching TODO comment sits at the top of `release.yml`.
+- **Deferred:** the `build` matrix in `.github/workflows/release.yml` still pins the retired `macos-14` label (GitHub retired that image on 2026-11-02), so its `aarch64-apple-darwin` entry cannot obtain a runner. The `x86_64-apple-darwin` entry is already on `macos-15-intel` and is unaffected; `macos-15` is the current arm64 label. The maintainer chose to address this separately.
+
+
+## Session Notes (2026-12-26, third): agent rotation and the reviewer consolidation
+
+- **Reviewer consolidation:** `code-review` and `plan-review` collapsed into one `reviewer` agent; the old names are gone, not aliased. `examples/prompts/reviewer.md` carries both briefs as sections, `## Reviewing a plan` and `## Reviewing code`. `code-review.md` and `plan-review.md` are deleted, removed from `prompt_files()` in `src/init.rs` and from both expected-prompt lists in `tests/cli.rs`. The default agent set is now eleven: `make`, `plan`, `elephant`, `build`, `reviewer`, `debug`, `researcher`, `explorer`, `test-runner`, `test-writer`, `doc-writer`.
+- **Agent model rotation:** `AgentConfig` gained an optional `models` list (JSON key `models`). Successive runs of an agent rotate through the entries in order. `model` remains the displayed value and the fallback; an explicit per-run model selection wins and skips the rotation. Shipped rotations in `default_agent_entries()`: `build` -> 4 options (`~openai/gpt-luna-latest`, `~anthropic/claude-haiku-latest`, `minimax/minimax-m4`, `moonshotai/kimi-k3.2-flash`); `reviewer` -> 3 options (`~anthropic/claude-sonnet-latest`, `~openai/gpt-sol-latest`, `~google/gemini-helium-latest`).
+- **`plan` retarget:** `plan` -> `openrouter:~deepseek/deepseek-flash-latest` (was `openrouter:~anthropic/claude-haiku-latest`).
+- **Shipped workflow:** the two review steps in `examples/workflows/elephants_and_goldfish.json` were retargeted to `reviewer` and their per-step `model` overrides removed so the agent's rotation applies; the two `plan` steps still pin `~anthropic/claude-haiku-latest` deliberately.
+- **Rotation counter:** the counter is per-engine, so each session starts on option 1.
+- **Breakage and repair:** the tree was briefly broken by a full-file rewrite of `src/init.rs` (a dropped `&` on `render_config_bytes`) and repaired.
+- **Docs:** `README.md` now names `reviewer` in the delegate-allowlist sentence; `examples/CONFIGURATION.md` shows `plan` on `openrouter:~deepseek/deepseek-flash-latest` and documents the `models` rotation key.

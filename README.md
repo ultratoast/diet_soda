@@ -730,7 +730,8 @@ executing `find` actions; Git pushes and history-rewriting operations; other VCS
 package/registry installs and publishes; `rmdir`, `chmod`, and `chown`; service
 managers and schedulers; OS installers; containers/cloud CLIs; privilege
 escalation; and network clients. A final deny tier blocks Git output/diff-exec
-flags and force-push forms. See the embedded
+flags, and a trailing approval tier gates force-push forms (`--force` and `-f`),
+so a forced push prompts instead of running. See the embedded
 [`examples/bash-permissions.json`](examples/bash-permissions.json) for the exact
 rules.
 
@@ -1148,7 +1149,7 @@ MCP connection are serialized to preserve JSON-RPC state.
 
 Add `delegate`/`delegate_parallel` to an agent's `tools` allowlist when it should be
 able to dispatch children; the default `make` agent has both, as do `elephant`,
-`code-review`, and `debug`. Because children are never narrowed by their parent,
+`reviewer`, and `debug`. Because children are never narrowed by their parent,
 a read-only agent that has `delegate` can still cause writes by delegating to an
 editing agent, so remove `delegate`/`delegate_parallel` from agents that must never
 write.

@@ -101,7 +101,7 @@ fn simple_workflow(title: &str, steps: Vec<(&str, bool)>) -> Workflow {
             .into_iter()
             .map(|(prompt, hitl)| Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: prompt.into(),
                 mcps: vec![],
                 hitl,
@@ -820,28 +820,28 @@ async fn step_titles_sanitize_collapse_and_cap_at_160_chars() {
         steps: vec![
             Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: "draft the plan".into(),
                 mcps: vec![],
                 hitl: false,
             },
             Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: "draft\nthe\tplan\rwith\rinternal\twhitespace".into(),
                 mcps: vec![],
                 hitl: false,
             },
             Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: long_prompt,
                 mcps: vec![],
                 hitl: false,
             },
             Step {
                 agent: None,
-                model: "openai/gpt-4.1-mini".into(),
+                model: Some("openai/gpt-4.1-mini".into()),
                 prompt: utf8_prompt,
                 mcps: vec![],
                 hitl: false,
@@ -1113,7 +1113,7 @@ async fn undeclared_template_variable_in_step_prompt_fails_before_start_is_emitt
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "before {{unknown_var}} after".into(),
             mcps: vec![],
             hitl: false,
@@ -1194,7 +1194,7 @@ async fn workflow_title_with_control_chars_is_sanitized_in_step_title() {
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "draft the plan".into(),
             mcps: vec![],
             hitl: false,
@@ -1254,7 +1254,7 @@ async fn workflow_titles_strip_bidi_zero_width_and_line_separator_characters() {
         author: "test".into(),
         steps: vec![Step {
             agent: None,
-            model: "openai/gpt-4.1-mini".into(),
+            model: Some("openai/gpt-4.1-mini".into()),
             prompt: "answer".into(),
             mcps: vec![],
             hitl: false,

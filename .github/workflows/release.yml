@@ -1,4 +1,18 @@
 name: Binary Builds and Releases
+# TODO(maintainer, 2026-12-26): a pull request merged into `main` should build the
+# release matrix and PUBLISH the release on the origin repository.
+#
+# Today this workflow runs on every push to `main` and on `v*` tags, builds all
+# three targets, and publishes only for a tag or a manual `workflow_dispatch` -
+# so a push to `main` builds binaries and posts nothing, at the cost of three
+# runners per push.
+#
+# Deferred separately: the `build` matrix below still pins the retired `macos-14`
+# label (GitHub retired that image on 2026-11-02), so its `aarch64-apple-darwin`
+# entry cannot obtain a runner. `x86_64-apple-darwin` is already on
+# `macos-15-intel` and is unaffected; `macos-15` is the current arm64 label.
+# Do not "fix" the label without deciding the release trigger at the same time -
+# see the note in CLAUDE.md.
 
 on:
   push:

@@ -75,7 +75,13 @@ pub struct Workflow {
 pub struct Step {
     #[serde(default)]
     pub agent: Option<String>,
-    pub model: String,
+    /// Optional pinned model. When present, the step runs exactly that
+    /// model and never rotates, just as before the field became optional.
+    /// When omitted, the step runs through the step agent's configured
+    /// model / rotation list instead. Omitted models are not serialized,
+    /// so the `workflow_start` session record keeps the file's shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub prompt: String,
     pub mcps: Vec<McpReference>,
     pub hitl: bool,
@@ -104,9 +110,14 @@ impl Workflow {
                     bail!("Step {} unknown agent: {agent}", index + 1);
                 }
             }
-            config
-                .resolve_model(&step.model)
-                .with_context(|| format!("Step {} model", index + 1))?;
+            // A model-less step resolves its model from the step agent at
+            // run time (configured model or rotation), so only a pinned
+            // model is validated here.
+            if let Some(model) = &step.model {
+                config
+                    .resolve_model(model)
+                    .with_context(|| format!("Step {} model", index + 1))?;
+            }
             if step.prompt.trim().is_empty() {
                 bail!("Step {} prompt is empty", index + 1);
             }
@@ -145,13 +156,16 @@ pub async fn run(
     // all returned before step 1 runs. This only composes/validates the
     // scope; it renders no prompts, connects no tools, and emits no
     // lifecycle or session events, leaving actual step execution and
-    // HITL ordering untouched.
+    // HITL ordering untouched. `Engine::scope` with no parent is the
+    // non-rotating resolution path, so a model-less step is validated
+    // against its agent's configured model without advancing the
+    // rotation counter: only the actual step run below rotates.
     for (index, step) in workflow.steps.iter().enumerate() {
         engine
             .scope(
                 &Selection {
                     agent: step.agent.clone().or(selection.agent.clone()),
-                    model: Some(step.model.clone()),
+                    model: step.model.clone(),
                     agent_mode: None,
                     ..selection.clone()
                 },
@@ -186,10 +200,18 @@ pub async fn run(
             let title = step_title(&workflow.title, index + 1, &step.prompt);
             let step_selection = Selection {
                 agent: step.agent.clone().or(selection.agent.clone()),
-                model: Some(step.model.clone()),
+                model: step.model.clone(),
                 agent_mode: None,
                 ..selection.clone()
             };
+            // A step WITH a pinned `model` keeps today's behaviour exactly:
+            // `run_selection` leaves an explicit model untouched, so the step
+            // pins it and never advances the rotation counter. A model-less
+            // step routes through the same rotation entry point as a
+            // top-level run, so the step agent's `models` list cycles per
+            // run. The counter advances here — on the actual run — never in
+            // the preflight above.
+            let step_selection = engine.run_selection(&step_selection).await;
             let mut scope = engine.scope(&step_selection, &context, None).await?;
             scope.mcps = intersect(
                 scope.mcps,

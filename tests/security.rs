@@ -682,7 +682,7 @@ async fn missing_unified_bash_permissions_file_falls_back_to_embedded_defaults()
         tools::check_bash_permissions(&config, "rm", &["-rf".into(), "build".into()],).is_err()
     );
     // AWS and gh mutations are approval-gated rather than hard-blocked by the
-    // shipped defaults; the shipped default hard-denies force-push.
+    // shipped defaults; force-push is approval-gated the same way.
     assert!(tools::check_bash_permissions(
         &config,
         "gh",
@@ -690,8 +690,14 @@ async fn missing_unified_bash_permissions_file_falls_back_to_embedded_defaults()
     )
     .is_ok());
     assert!(tools::check_bash_permissions(&config, "aws", &["s3".into(), "rm".into()],).is_ok());
-    assert!(
-        tools::check_bash_permissions(&config, "git", &["push".into(), "--force".into()],).is_err()
+    assert_eq!(
+        tools::evaluate_bash_permissions(&config, "git", &["push".into(), "--force".into()],)
+            .expect("embedded default must load"),
+        tools::BashDecision::Rule {
+            pattern: "git push --force*".to_owned(),
+            action: tools::BashAction::Ask,
+        },
+        "force-push must be approval-gated by the embedded default"
     );
     // Benign commands must keep auto-running under the embedded policy.
     assert!(tools::check_bash_permissions(&config, "ls", &["-la".into()],).is_ok());
