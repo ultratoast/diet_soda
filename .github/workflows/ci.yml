@@ -1,9 +1,7 @@
 name: Rust
 
 # Feature branches are covered by the pull_request event; matching pushes too
-# would run the whole matrix twice per commit. That duplication also makes two
-# macOS jobs compete for a single runner, and the loser is cancelled - leaving a
-# cancelled `macos-network-sandbox` check on every commit.
+# would run the whole matrix twice per commit.
 on:
   push:
     branches: [main]
@@ -51,18 +49,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
 
-
-  macos-network-sandbox:
-    # GitHub retired the macOS 14 runner image on 2026-11-02; jobs labelled
-    # `macos-14` are no longer assigned a runner and are cancelled within a
-    # second with zero steps. See
-    # https://github.blog/changelog/2026-10-01-github-actions-macos-14-runner-image-retirement/
-    # Do not lower this back to macos-14.
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.84.1"
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked --test network_sandbox
+# The macOS network-sandbox job was removed from CI: it runs on every push and
+# could not obtain a runner on this repository - with the retired `macos-14`
+# label it was cancelled one second after start, and on `macos-15` it queued
+# for many minutes and was cancelled with zero steps and no runner assigned.
+# `tests/network_sandbox.rs` remains in the repository and can be run on a
+# macOS checkout; the release workflow still builds a macOS target.
+# Maintainer's call (2026-12-26): do not run a per-target test job on every
+# push. See the release intent noted in CLAUDE.md and release.yml.
