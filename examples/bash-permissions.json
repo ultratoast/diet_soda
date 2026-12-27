@@ -138,9 +138,9 @@
     "git * --textconv*": "deny",
     "git * --filters*": "deny",
     "git * --open-files-in-pager*": "deny",
-    "git push --force*": "deny",
-    "git push * --force*": "deny",
-    "git push * -f*": "deny",
-    "git push -f*": "deny"
+    "git push --force*": "ask",
+    "git push * --force*": "ask",
+    "git push * -f*": "ask",
+    "git push -f*": "ask"
   }
 }

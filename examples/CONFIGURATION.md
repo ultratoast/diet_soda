@@ -255,8 +255,9 @@ because the narrower rule comes later — swapping the two lines turns the hard
 deny into a prompt. Because the last match wins, a later `allow` *does* override
 an earlier `deny`; place deny rules **after** any broader allow rules
 (deny-last convention) to keep the block authoritative. The shipped default
-follows this: `"git push --force*": "deny"` is the final rule, after
-`"git push*": "ask"`. JSON tooling that sorts keys or round-trips the file
+uses the same ordering with `ask` instead of `deny`: its four force-push rules
+sit last, after `"git push*": "ask"`, so `git push --force` prompts for approval
+rather than running. JSON tooling that sorts keys or round-trips the file
 through a re-serializer changes policy meaning, and a repeated glob is kept as
 two rules with the later occurrence winning.
 
@@ -332,8 +333,9 @@ driver, and `git log --output=<file>`, which writes a file. `git status` is
 likewise excluded: it can execute a repository-configured `core.fsmonitor`
 hook and writes `.git/index`. `git status`, `git log`, `git diff`, and
 `git show` therefore prompt; add an allow rule if you accept that trade-off.
-The `"git push --force*": "deny"` rule also matches `--force-with-lease` and
-`--force-if-includes`; that breadth is intentional and conservative.
+The shipped `"git push --force*"` approval rule also matches `--force-with-lease`
+and `--force-if-includes`; that breadth is intentional and conservative, so a
+force-push always prompts.
 
 `shell` stays within each agent's tool scope: root/main agents have it, while a
 child needs it in its explicit `tools` list. The `write_file`,

@@ -730,7 +730,8 @@ executing `find` actions; Git pushes and history-rewriting operations; other VCS
 package/registry installs and publishes; `rmdir`, `chmod`, and `chown`; service
 managers and schedulers; OS installers; containers/cloud CLIs; privilege
 escalation; and network clients. A final deny tier blocks Git output/diff-exec
-flags and force-push forms. See the embedded
+flags, and a trailing approval tier gates force-push forms (`--force` and `-f`),
+so a forced push prompts instead of running. See the embedded
 [`examples/bash-permissions.json`](examples/bash-permissions.json) for the exact
 rules.
 

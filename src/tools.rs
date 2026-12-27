@@ -10759,7 +10759,7 @@ mod tests {
         // (1) Dispatch collapses a bare `env` chain (`unwrap_env_chain`)
         // before policy runs, so the payload meets its rule directly. Mirror
         // that exact pipeline (the shipped policy carries the ask rule, the
-        // four `git push --force` deny rules, and the blocked
+        // four `git push --force` approval-gate rules, and the blocked
         // commands/patterns):
         let shipped_dir = tempfile::tempdir().unwrap();
         let shipped = Config {
@@ -10782,8 +10782,8 @@ mod tests {
         let decision =
             command_read_status(&shipped, "shell", &command, &args, true, false).unwrap();
         assert!(
-            matches!(decision, CmdDecision::Deny(_)),
-            "collapsed `env git push --force`: expected Deny, got {decision:?}"
+            matches!(decision, CmdDecision::Prompt(_)),
+            "collapsed `env git push --force`: expected Prompt, got {decision:?}"
         );
         let (command, args) =
             crate::shell_wrapper::unwrap_env_chain("env", &argv(&["rm", "-rf", "x"]))
@@ -10813,11 +10813,13 @@ mod tests {
 
         // (2) Parseable `bash -c` scripts are judged segment-by-segment
         // (`assess_wrapped_commands`), so gated payloads stay gated there.
-        for (script, expect_deny) in [
-            ("git push", false),
-            ("git push --force", true),
-            ("rm -rf x", true),
-            ("dd if=x", true),
+        // A force-push is gated, not hard-refused: it must surface as an
+        // approval that names the force-push rule, never as a silent allow.
+        for (script, expect_deny, approval_rule) in [
+            ("git push", false, Some("git push*")),
+            ("git push --force", false, Some("git push --force*")),
+            ("rm -rf x", true, None),
+            ("dd if=x", true, None),
         ] {
             let parsed = crate::shell_wrapper::unwrap_shell_c(
                 "bash",
@@ -10837,6 +10839,16 @@ mod tests {
                     !assessment.approval_reasons.is_empty() && assessment.deny_reasons.is_empty(),
                     "{script}: {assessment:?}"
                 );
+                if let Some(rule) = approval_rule {
+                    assert!(
+                        assessment
+                            .approval_reasons
+                            .iter()
+                            .any(|reason| reason.contains(rule)),
+                        "{script}: expected approval citing {rule}, got {:?}",
+                        assessment.approval_reasons
+                    );
+                }
             }
         }
         // An outside-workspace path inside a wrapped script is reported.
@@ -10900,7 +10912,7 @@ mod tests {
             "`nohup dd if=x` must hit the `dd` blacklist entry: got {decision:?}"
         );
 
-        // The `git push --force` deny rules reached through a launcher.
+        // The `git push --force` approval rules reached through a launcher.
         let decision = command_read_status(
             &shipped,
             "shell",
@@ -10911,8 +10923,8 @@ mod tests {
         )
         .unwrap();
         assert!(
-            matches!(decision, CmdDecision::Deny(_)),
-            "`nohup git push --force` must hit the deny rules: got {decision:?}"
+            matches!(decision, CmdDecision::Prompt(_)),
+            "`nohup git push --force` must hit the approval rules: got {decision:?}"
         );
 
         // Ask rule reached through a launcher.
@@ -12141,16 +12153,22 @@ mod tests {
             ("kill", &["1"]),
             ("terraform", &["plan"]),
             ("kubectl", &["get", "pods"]),
-            ("git", &["push", "--force"]),
-            ("git", &["push", "--force", "origin", "main"]),
-            ("git", &["push", "origin", "-f"]),
-            ("git", &["push", "-f"]),
-            ("git", &["push", "-f", "origin", "main"]),
             ("git", &["diff", "--output=x"]),
             // The shipped "git * --textconv*" policy deny covers this subject.
             ("git", &["log", "--textconv"]),
             ("shred", &["x"]),
             ("mkfs", &["x"]),
+        ];
+        // Force-push forms ship as `ask`, so they are gated instead of
+        // hard-denied: an edit-capable agent is asked for approval first, a
+        // read-only agent is refused outright. Neither may run unattended.
+        let gated: &[(&str, &[&str])] = &[
+            ("git", &["push", "--force"]),
+            ("git", &["push", "--force", "origin", "main"]),
+            ("git", &["push", "origin", "--force"]),
+            ("git", &["push", "origin", "-f"]),
+            ("git", &["push", "-f"]),
+            ("git", &["push", "-f", "origin", "main"]),
         ];
         for can_edit in [false, true] {
             for (command, args) in cases {
@@ -12160,6 +12178,21 @@ mod tests {
                 assert!(
                     matches!(decision, CmdDecision::Deny(_)),
                     "{command} {args:?}, can_edit={can_edit}: expected Deny, got {decision:?}"
+                );
+            }
+            for (command, args) in gated {
+                let decision =
+                    command_read_status(&config, "shell", command, &argv(args), can_edit, false)
+                        .unwrap();
+                let expected = if can_edit { "Prompt" } else { "Deny" };
+                let gated_ok = if can_edit {
+                    matches!(decision, CmdDecision::Prompt(_))
+                } else {
+                    matches!(decision, CmdDecision::Deny(_))
+                };
+                assert!(
+                    gated_ok,
+                    "{command} {args:?}, can_edit={can_edit}: expected {expected}, got {decision:?}"
                 );
             }
         }

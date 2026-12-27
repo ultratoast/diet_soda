@@ -63,10 +63,16 @@ fn embedded_default_bash_policy_keeps_destructive_commands_blocked() {
         decide(&config, "rm", &["-rf", "/"]),
         BashDecision::Denied { .. }
     ));
-    assert!(matches!(
+    // Force-push is gated, not hard-refused: the shipped policy asks for
+    // approval on the explicit force-push rule instead of silently allowing it.
+    assert_eq!(
         decide(&config, "git", &["push", "--force"]),
-        BashDecision::Denied { .. }
-    ));
+        BashDecision::Rule {
+            pattern: "git push --force*".to_owned(),
+            action: BashAction::Ask,
+        },
+        "force-push must require approval"
+    );
 }
 
 #[test]
@@ -81,10 +87,16 @@ fn embedded_default_bash_policy_is_allow_all_with_blacklist() {
         "git push*",
         BashAction::Ask,
     );
-    assert!(matches!(
+    // The explicit force-push rule beats both the `git push*` ask rule and the
+    // catch-all `allow`, and resolves to a prompt rather than a silent run.
+    assert_eq!(
         decide(&config, "git", &["push", "--force"]),
-        BashDecision::Denied { .. }
-    ));
+        BashDecision::Rule {
+            pattern: "git push --force*".to_owned(),
+            action: BashAction::Ask,
+        },
+        "force-push must require approval"
+    );
     assert!(matches!(
         decide(&config, "rm", &["-rf", "/"]),
         BashDecision::Denied { .. }
