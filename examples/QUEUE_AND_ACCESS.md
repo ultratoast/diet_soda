@@ -72,6 +72,32 @@ Outside-workspace shell commands and custom command tools remain approved per
 call because a command can do more than read. A persistent command-family grant
 does not widen outside-workspace access.
 
+The access model marks `/usr/bin`, `/usr/local/bin`, and `/usr/share` read +
+execute only: the harness's own read tools never prompt there, including through a symlink under an
+allowed root that resolves into one of them (a `.venv/bin/python` →
+`/usr/bin/python3.12`). A shell invocation consults those wider roots only
+when its program is a bare name with no directory component and that name is
+on a built-in audited read-only allowlist (`ls`, `cat`, `grep`, `find`,
+`stat`, checksum/diff/hex-dump readers, …) while the invocation itself stays
+read-only — no mutating flag or inline redirect (`find -exec`), no wrapper,
+script, network, or credential CLI. That gate deliberately does not reuse the
+auto-run classifier, which is an approval heuristic rather than a read-only
+guarantee: `sort` (`-T <dir>` spills temporary files), `git` (`status` can
+refresh an index), `less`/`more` (honour `LESSOPEN`), `file` (`-C` writes a
+compiled magic file), plus `awk` and `sed`, are not on the list. Mutating
+invocations (`cp`, `mv`, `sed -i`, …), launchers (`timeout 5 ls <path>`,
+`env FOO=1 ls <path>`, `xargs …`), a `cd` into one of these directories inside
+a `shell -c` script, and argv paths under the read-only extras (the config
+directory, `extra_read_roots`, the Cargo homes) keep the narrower write roots
+and still ask. One launcher is an exception: a bare duplicated `env` chain is
+collapsed before the gates run, so `env ls <path>` is judged as its subject
+and does widen, while a launcher that cannot be collapsed — flags, variable
+assignments, empty tokens, or a path-shaped subject — keeps the narrow
+write-arm roots and still prompts. The wider roots cover the qualifying
+program's path operands, not the directory as a whole: an explicit
+`/usr/bin/ls`, a command tool's `cwd` under them, and a symlink that resolves
+outside every root still ask.
+
 ### Standing grant
 
 Set `"allow_outside_workspace": true` on an agent to skip the outside-path
@@ -93,6 +119,10 @@ configured with `allow_outside_workspace: true` is granted deliberately.
   after approval, and a `deny` rule fails the call before the prompt appears.
 - Directory and per-call grants last for the running session only and are not
   persisted to disk.
+- A session `p` grant is never offered for a read + execute or read-only
+  directory (approving a write such as `cp x /usr/share/y` stays per call);
+  the prompt still appears, but only directories writes may legitimately
+  reach can be remembered for the session.
 
 ### Approval dialog
 

@@ -350,6 +350,46 @@ examples/config.json exercises the main configuration shapes.
   qualifies (`/usr/bin/gws`, not `./target/debug/gws`), and these CLIs are
   also in `NETWORK_CREDENTIAL_COMMANDS`, so the read-only args classifier
   decides only where the unified table consults it.
+- Shell path roots are arm-aware (`shell_path_roots`, `shell_roots_may_widen`,
+  `invocation_is_read_only`, `read_execute_roots`, `WIDEN_READ_ONLY_COMMANDS` in
+  `src/tools.rs`): the write arm (workspace, home, `/tmp`, `/dev`) always
+  applies; the read + execute roots (`/usr/bin`, `/usr/local/bin`, `/usr/share`)
+  are added only when the program is a bare name with no directory component
+  whose name is in `WIDEN_READ_ONLY_COMMANDS` — an audited `[&str; 34]` list of
+  pure readers (`ls`, `cat`, `head`/`tail`, `grep`/`rg`, `find`,
+  `fd`/`fdfind`, `stat`/`du`/`df`, `readlink`/`realpath`, `cmp`/`diff`,
+  checksum tools, `strings`/`od`/`hexdump`, `basename`/`dirname`,
+  …) — AND `invocation_is_read_only` (not script-driven, not a wrapper or
+  launcher, accepted by the positive allowlist classifier, not mutating or
+  network, no inline redirect, not a credential CLI — it is
+  `!shell_command_is_unsafe`) still holds, so a mutating flag on an allowlisted
+  program (`find -exec`, an inline redirect) never widens. The widening does
+  NOT reuse `classify_safe_command`: that is an auto-run approval heuristic,
+  not a read-only guarantee, so the list deliberately omits `sort` (`-T <dir>`
+  spills temporary files), `git` (`status` can refresh an index),
+  `less`/`more` (honour `LESSOPEN`), `file` (`-C` writes a compiled magic
+  file), plus `awk` and `sed`. Classifier decisions are keyed on the basename,
+  so path-shaped spellings (`./ls`, `workspace/bin/ls`, `/usr/bin/ls`) keep the
+  narrow roots. Paths are canonicalized before the check, so a symlink under an
+  allowed root that resolves into a read + execute root
+  (`~/emoticon/broker/.venv/bin/python` → `/usr/bin/python3.12`) is exempt and
+  one resolving outside every root still asks. Mutating invocations never widen
+  — a write into `/usr/bin`, `/usr/local/bin`, or `/usr/share` still prompts.
+  Launchers are keyed on the invocation as written and never inherit the
+  subject's widening (`timeout 5 ls <path>`, `env FOO=1 ls <path>`, `xargs …`
+  still prompt, and the outside-path scan still sees through a launcher so a
+  wrapped subject cannot hide a path) — except that a bare duplicated `env`
+  chain is collapsed before the gates run (`unwrap_env_chain` in
+  `src/shell_wrapper.rs`; flags, variable assignments, empty tokens, and
+  path-shaped subjects stay wrapped), so `env ls <path>` is judged as its
+  subject and does widen, while a launcher that cannot be collapsed keeps the
+  narrow write-arm roots and still prompts. A `cd` into a read + execute root
+  inside a `shell -c` script still prompts (`cd <dir> — outside workspace`;
+  `command_cwd_outside` judges against the write arm only). The read arm's
+  read-only extras (config directory, `Config::extra_read_roots`, both Cargo
+  homes) are deliberately never widened for shell — an operator-declared root
+  can be user-writable — so shell argv naming a path under them still prompts,
+  exactly as before.
 - Awk family (`awk`, `gawk`, `mawk`, `nawk`, `original-awk`): fail-closed
   scanner `src/awk_script.rs` (`scan_awk_args(args) -> AwkScan { may_execute,
   may_write }`). Non-executing programs are permitted reads for every agent
@@ -357,14 +397,26 @@ examples/config.json exercises the main configuration shapes.
   awk-family arm mirrors non-executing sed/perl; editors may write, so
   `print $1 > "out"` runs for editors and is denied for read-only agents).
   Programs that can run a command (`system(...)`, pipes to commands, `|&`) or
-  cannot be inspected (`-f program.awk`, `--source`, unrecognized options)
-  prompt editors and are denied for read-only agents; `classify_safe_command`
-  has an awk-family arm returning `!may_execute && !may_write`, and the
-  catch-all-allow editor chain prompts only when `may_execute`. Explicit
-  operator rules win: `upgrade_catchall_ask_to_allow` touches only a missing
-  rule or the catch-all `*` ask, so a specific `awk*` `ask`/`deny` rule is
-  honored as written. Supersedes the older "awk stays interpreter-gated"
-  session note.
+  cannot be inspected (`-f program.awk`, `--source`, unrecognized options, or
+  any `-W` long-option alias — bare `-W exec=…` or attached
+  `-Wdump-variables=…` — because those gawk aliases can execute code or write
+  files, so the scanner fails closed) prompt editors and are denied for
+  read-only agents; `classify_safe_command` has an awk-family arm returning
+  `!may_execute && !may_write`, and the catch-all-allow editor chain prompts
+  only when `may_execute`. Explicit operator rules win:
+  `upgrade_catchall_ask_to_allow` touches only a missing rule or the catch-all
+  `*` ask, so a specific `awk*` `ask`/`deny` rule is honored as written.
+  Supersedes the older "awk stays interpreter-gated" session note.
+- Git leading globals: a single-dash all-numeric flag (`git -3`, the
+  diff-context shorthand) no longer prompts as an unrecognized global — it
+  cannot point git at code, config, or a directory, and git rejects it itself,
+  so `git_leading_globals_all_known` treats it as benign and
+  `normalize_git_globals` strips it when the bash-policy subject is
+  normalized, keeping family rules matching (`git -3 push` still matches
+  `git push*` and still asks). Read-only agents still deny `git -3`
+  (`git_args_are_read_only` leaves it unrecognized); every other unrecognized
+  git global still prompts with "unrecognized git global options require
+  approval".
 - Command-family approvals offer `y` once, `p` for that family through the
   current session, `n` to reject, and `a` to abort. Grants are in memory, shared
   by subagents, and reset by `/clear` and `/new`; they do not bypass explicit
@@ -373,7 +425,11 @@ examples/config.json exercises the main configuration shapes.
   directory per session; shell commands and custom command tools with an
   outside cwd are approved per call. The standing `allow_outside_workspace`
   grant suppresses only the outside-path approval reason, and only for forms
-  the allowlist recognizes as safe. Children only intersect grants.
+  the allowlist recognizes as safe. Children only intersect grants. A session
+  `p` grant is never offered for a directory the access model marks read-only
+  or read + execute: `shell_grantable_dirs` (`src/engine/dispatch.rs`) filters
+  proposed outside directories against the read arm, so the prompt appears but
+  nothing is remembered for them.
 
 ### Header and kitty geometry
 - The header occupies terminal rows 1-2 (`HEADER_HEIGHT = 2`): the logo column

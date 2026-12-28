@@ -175,20 +175,26 @@ const OUTSIDE_SEGMENT_REASON: &str = "— outside workspace";
 /// - an existing directory is granted as itself, anything else as its
 ///   parent (so a target that does not exist yet still grants the
 ///   directory that will hold it);
-/// - paths inside the workspace or inside `default_access_roots` are
-///   dropped — they never needed a grant;
+/// - paths inside the workspace or inside the per-invocation root set from
+///   `tools::shell_path_roots` (the write arm, plus the read + execute roots
+///   for a read-only bare-name invocation) are dropped — they never needed a
+///   grant;
 /// - the filesystem root is never returned: a `/` grant would silently
 ///   cover every outside path for the rest of the session.
 ///
 /// Directories keep first-seen argv order and are deduplicated, so
 /// `directories[0]` is stable for the approval detail.
+///
+/// The flag is `false` when the directory list may be narrower than the real
+/// set of outside targets, and callers must then refuse to reuse or record a
+/// session grant.
 fn shell_outside_directories(
     config: &Config,
     command: &str,
     argv: &[String],
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, bool)> {
     let workspace = std::fs::canonicalize(&config.workspace)?;
-    let roots = tools::default_access_roots(config, false);
+    let roots = tools::shell_path_roots(config, tools::shell_roots_may_widen(command, argv));
     let mut directories: Vec<PathBuf> = Vec::new();
     for arg in tools::effective_path_args(command, argv) {
         if arg.is_empty() {
@@ -200,9 +206,11 @@ fn shell_outside_directories(
         } else {
             workspace.join(raw)
         };
-        // Only existing paths are canonicalized; a missing target keeps its
-        // spelling so its parent can be granted (mirrors `read_directory`).
-        let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+        // Lenient canonicalization: walk up to the deepest existing ancestor,
+        // resolve it, and re-attach the tail. A lexical `/etc/../usr/bin` would
+        // otherwise slip past `under_any_root` and become grantable, letting
+        // `p` remember a path that later writes resolve into a protected root.
+        let resolved = tools::canonicalize_lenient(&candidate);
         let directory = if resolved.is_dir() {
             resolved
         } else {
@@ -221,7 +229,12 @@ fn shell_outside_directories(
             directories.push(directory);
         }
     }
-    Ok(directories)
+    let complete = tools::resolve_launcher(command, argv).is_none()
+        && !tools::effective_path_args(command, argv).iter().any(|arg| {
+            arg.split_once('=')
+                .is_some_and(|(_, value)| !value.is_empty() && !value.starts_with('-'))
+        });
+    Ok((directories, complete))
 }
 #[derive(Clone)]
 /// A tool advertised to the model and the metadata the engine needs to
@@ -822,26 +835,55 @@ impl Engine {
         );
         let custom_policy_ask = policy_ask && matches!(&tool.source, Source::Custom);
         let shell_outside = call.name == "shell"
-            && (tools::shell_paths_outside(
-                config,
-                &tools::effective_path_args(shell_command, &shell_argv),
-            )? || wrapped_assessment
-                .as_ref()
-                .is_some_and(|assessment| assessment.any_outside));
+            && (tools::shell_paths_outside(config, shell_command, &shell_argv)?
+                || wrapped_assessment
+                    .as_ref()
+                    .is_some_and(|assessment| assessment.any_outside));
         // Outside shell directories proposed for a session-long grant, reduced
         // the same way `read_file` reduces an outside read to a directory
         // (workspace and default access roots dropped). A non-empty set whose
-        // entries are ALL already in `self.outside_dirs` treats the call as
-        // granted: only the outside-workspace reason is satisfied below —
-        // policy asks, `hitl` and heuristic prompts keep firing, matching how
-        // a granted `read_file` directory suppresses `outside_read` and
-        // nothing else.
-        let shell_outside_dirs = if shell_outside {
+        // entries are ALL grantable and already in `self.outside_dirs` treats
+        // the call as granted: only the outside-workspace reason is satisfied
+        // below — policy asks, `hitl` and heuristic prompts keep firing,
+        // matching how a granted `read_file` directory suppresses
+        // `outside_read` and nothing else.
+        let (shell_outside_dirs, shell_dirs_complete) = if shell_outside {
             shell_outside_directories(config, shell_command, &shell_argv)?
         } else {
-            Vec::new()
+            (Vec::new(), false)
         };
-        let shell_dirs_granted = if shell_outside_dirs.is_empty() {
+        // A directory the access model marks read-only or read + execute is
+        // never handed out as a session-long grant: `p` must only cover
+        // directories that writes may legitimately reach. The needing-approval
+        // set above still prompts for the others (`cp x /usr/share/y` asks),
+        // it just does not offer to remember them.
+        let shell_grantable_dirs: Vec<PathBuf> = {
+            let read_arm = tools::default_access_roots(config, false);
+            shell_outside_dirs
+                .iter()
+                .filter(|directory| !tools::under_any_root(directory, &read_arm))
+                .cloned()
+                .collect()
+        };
+        // The collector above only sees the outer argv. When a wrapped
+        // `bash -c` segment reaches outside, or when the collector itself
+        // reported an incomplete view (a launcher subject or an
+        // `--option=value` path it does not scan), the directory set cannot be
+        // trusted to cover the call: never reuse or record a session grant.
+        let shell_grant_coverage = shell_dirs_complete
+            && !wrapped_assessment
+                .as_ref()
+                .is_some_and(|assessment| assessment.any_outside);
+        // A previously recorded grant only covers directories the access model
+        // is willing to hand out in the first place. `self.outside_dirs` is
+        // shared with `read_file` approvals and with earlier shell grants, so
+        // a directory that was granted earlier in the session must not silence
+        // the prompt for a write into a read + execute or read-only directory.
+        // Reuse also requires complete coverage of the call's outside targets.
+        let shell_dirs_granted = if shell_outside_dirs.is_empty()
+            || shell_grantable_dirs.len() != shell_outside_dirs.len()
+            || !shell_grant_coverage
+        {
             false
         } else {
             let granted = self.outside_dirs.lock().await;
@@ -903,8 +945,15 @@ impl Engine {
         // just the directory named in the detail: `approve_internal`
         // auto-approves a later call whose key matches, so a narrower key
         // would let a call that introduces a NEW directory ride on an old
-        // grant. Sorted so argv order alone cannot force a second prompt.
-        let outside_persist_key = if shell_dirs_granted || shell_outside_dirs.is_empty() {
+        // grant. Sorted so argv order alone cannot force a second prompt. A `p`
+        // grant is only offered when every directory needing approval is
+        // write-grantable, because the key covers the whole sorted set. The
+        // collector must also completely cover the call's outside targets.
+        let outside_persist_key = if shell_dirs_granted
+            || shell_outside_dirs.is_empty()
+            || shell_grantable_dirs.len() != shell_outside_dirs.len()
+            || !shell_grant_coverage
+        {
             None
         } else {
             let mut sorted = shell_outside_dirs.clone();
@@ -1026,9 +1075,12 @@ impl Engine {
             }
             // Only `p` records the shell directory grant: a plain approval
             // stays per-call, so the next outside call prompts again as before.
+            // Only the grantable subset is remembered; a directory the access
+            // model refuses to hand out is approved for this call only, so the
+            // next write into it keeps prompting.
             if decision == Decision::ApprovePersist && !shell_outside_dirs.is_empty() {
                 let mut granted = self.outside_dirs.lock().await;
-                for directory in &shell_outside_dirs {
+                for directory in &shell_grantable_dirs {
                     granted.insert(directory.clone());
                 }
             }

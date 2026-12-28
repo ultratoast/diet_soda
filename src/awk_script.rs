@@ -63,13 +63,21 @@ pub fn scan_awk_args(args: &[String]) -> AwkScan {
             }
             continue;
         }
-        if arg == "-F" || arg == "-v" || arg == "-W" {
+        if arg == "-F" || arg == "-v" {
             i += 2;
             continue;
         }
-        if arg.starts_with("-F") || arg.starts_with("-v") || arg.starts_with("-W") {
+        if arg.starts_with("-F") || arg.starts_with("-v") {
             i += 1;
             continue;
+        }
+        if arg.starts_with("-W") {
+            // `-W` (both the bare `-W opt` and the attached `-Wopt=val` forms)
+            // selects gawk long options such as `exec=`, `dump-variables=`,
+            // `profile=`, `pretty-print=`, and `include=`, several of which
+            // execute code or write files, so the program cannot be inspected.
+            result.may_execute = true;
+            return result;
         }
         if arg.starts_with("-f") || arg.starts_with("-e") {
             // The program text lives in a file (or a separate `-e`/`--file`
@@ -269,7 +277,12 @@ mod tests {
             false,
             "long assign",
         );
-        assert_flags(&["-W", "v", "{print $1}", "f"], false, false, "legacy -W");
+        assert_flags(
+            &["-W", "v", "{print $1}", "f"],
+            true,
+            false,
+            "legacy -W long-option alias fails closed",
+        );
         assert_flags(
             &["--", "{print $1}", "f"],
             false,
@@ -292,12 +305,25 @@ mod tests {
             false,
             "unknown long option",
         );
+        assert_flags(&["-W"], true, false, "-W with no value fails closed");
+        assert_flags(
+            &["-Wdump-variables=/tmp/out", "{print}", "f"],
+            true,
+            false,
+            "gawk -W dump-variables",
+        );
+        assert_flags(&["-W", "exec=prog.awk", "f"], true, false, "gawk -W exec");
+        assert_flags(
+            &["-Wprofile=/tmp/prof", "{print}", "f"],
+            true,
+            false,
+            "gawk -W profile",
+        );
     }
 
     #[test]
     fn missing_program_defaults_to_harmless() {
         assert_flags(&[], false, false, "no arguments");
         assert_flags(&["-F", ":"], false, false, "options without program");
-        assert_flags(&["-W"], false, false, "dangling option value");
     }
 }
