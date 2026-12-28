@@ -2022,3 +2022,56 @@ async fn bare_env_python_inline_code_runs_for_editors() {
         "env-collapsed inline python must auto-run for editors like a direct python3 -c: {content}"
     );
 }
+
+#[tokio::test]
+async fn read_of_read_execute_root_runs_end_to_end() {
+    let Ok(target) = std::fs::canonicalize("/usr/bin/env") else {
+        return;
+    };
+    let target = target.to_string_lossy().into_owned();
+    let (inside, content) =
+        contract_case("ls", &["-la", &target], true, &[], fail_if_approval).await;
+    assert_eq!(
+        inside.approvals,
+        0,
+        "ls read+execute target args={:?} target={target:?} must not prompt",
+        ["-la", &target]
+    );
+    assert_eq!(
+        tool_end_status(&inside),
+        Some(ActivityStatus::Success),
+        "ls read+execute target={target:?} must succeed: {content}"
+    );
+    assert!(
+        !inside.details.iter().any(|detail| detail.contains("outside the configured workspace"))
+            && !content.contains("outside the configured workspace"),
+        "ls read+execute target={target:?} must not report outside-workspace approval: details={:?} content={content}",
+        inside.details
+    );
+
+    let (outside, outside_content) = contract_case("ls", &["-la", "/etc/hosts"], true, &[], |_| {
+        Decision::Reject
+    })
+    .await;
+    assert_eq!(
+        outside.approvals,
+        1,
+        "ls /etc/hosts args={:?} must prompt",
+        ["-la", "/etc/hosts"]
+    );
+    assert!(
+        outside.details[0].contains("outside the configured workspace"),
+        "ls /etc/hosts args={:?} outside detail missing: {}",
+        ["-la", "/etc/hosts"],
+        outside.details[0]
+    );
+    assert_eq!(
+        outside.persist_allowed,
+        vec![true],
+        "ls /etc/hosts outside read must offer session directory grant"
+    );
+    assert!(
+        outside_content.contains("Tool rejected by user"),
+        "ls /etc/hosts rejected result must reach model: {outside_content}"
+    );
+}

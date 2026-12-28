@@ -168,6 +168,17 @@ inside the workspace unless the agent explicitly sets
 entry too, and it is never narrowed by — and never needs — the parent's setting.
 This filesystem boundary is separate from shell command-path matching and its
 outside-workspace approval checks, described below.
+The access model marks `/usr/bin`, `/usr/local/bin`, and `/usr/share`
+read + execute only: the harness's own read tools never prompt there. Shell argv matching widens
+those roots for path operands (including symlinks resolving into them) only for
+a bare program name on the built-in `WIDEN_READ_ONLY_COMMANDS` allowlist and
+when `invocation_is_read_only` holds—not merely because auto-run approves
+(`sort -T`, `git status`, `less`, `file -C` can write). A bare duplicated
+`env` chain is collapsed before the gates (`env ls <path>` widens), but wrapped
+launchers (`timeout 5 ls <path>`, `env FOO=1 ls <path>`), mutating flags
+(`find -exec`), and explicit paths (`./ls`, `workspace/bin/ls`, `/usr/bin/ls`)
+keep the narrow write roots. A `cd` in `shell -c` or a command tool's `cwd`
+under those directories also keeps narrow roots; writes there still prompt.
 
 Set `"bash-permissions": "unified"` to apply the shared
 `~/.config/diet_soda/bash-permissions.json` policy to shell, `gh`, and command

@@ -155,16 +155,17 @@ pub fn scan_sed_args(args: &[String]) -> SedScan {
     if scripts.is_empty() {
         result.may_execute = true;
     }
-    for script in scripts {
-        // GNU's historical matcher is not bracket-aware. When `[` appears
-        // before its closing delimiter, also scan the bracket-aware reading;
-        // either interpretation failing must remain fail-closed.
-        for bracket_aware in [false, true] {
-            let scan = ScriptParser::new(&script, bracket_aware).scan();
-            result.may_execute |= scan.may_execute;
-            for path in scan.paths {
-                push_unique(&mut result.paths, path);
-            }
+    // GNU sed concatenates multiple `-e`/`--expression` scripts with newlines
+    // into one script, so a `{ … }` block may open in one `-e` and close in
+    // another (`-e '13146{r f' -e 'd}'`). Parse the joined text: scanning each
+    // fragment on its own trips the unclosed-group check and reports an
+    // ordinary in-place edit as command execution.
+    let joined = scripts.join("\n");
+    for bracket_aware in [false, true] {
+        let scan = ScriptParser::new(&joined, bracket_aware).scan();
+        result.may_execute |= scan.may_execute;
+        for path in scan.paths {
+            push_unique(&mut result.paths, path);
         }
     }
     result
@@ -578,11 +579,31 @@ mod tests {
             &["3q5", "f"],
             &["--expression=s/a/b/", "f"],
             &["--in-place", "s/a/b/", "f"],
+            &[
+                "-i",
+                "-e",
+                "13146{r /tmp/tools_test_rows.txt",
+                "-e",
+                "d}",
+                "src/tools.rs",
+            ],
+            &["-e", "1{p", "-e", "d}", "f"],
+            &["-e", "1{p", "-e", "p", "-e", "}", "f"],
         ] {
             safe(args);
         }
         assert_eq!(s(&["s/x/y/w out.txt", "f"]).paths, ["out.txt"]);
         assert_eq!(s(&["r /etc/hosts", "f"]).paths, ["/etc/hosts"]);
+        let scanned = s(&[
+            "-i",
+            "-e",
+            "13146{r /tmp/tools_test_rows.txt",
+            "-e",
+            "d}",
+            "src/tools.rs",
+        ]);
+        assert!(!scanned.may_execute);
+        assert_eq!(scanned.paths, ["/tmp/tools_test_rows.txt"]);
     }
 
     #[test]
@@ -609,6 +630,9 @@ mod tests {
             &[][..],
             &["-e"],
             &["s/a/b/q", "f"],
+            &["-e", "1{p", "-e", "e id", "f"],
+            &["-e", "1{p", "f"],
+            &["-e", "}", "-e", "p", "f"],
         ] {
             unsafe_args(args);
         }

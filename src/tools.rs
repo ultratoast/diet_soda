@@ -1085,6 +1085,14 @@ fn normalize_git_globals(tokens: &[String]) -> Vec<String> {
             index += 1;
             continue;
         }
+        // A single-dash all-numeric flag (`-3`) is dropped like the other
+        // recognized globals so `git -3 push` still matches `git push*`.
+        if token.strip_prefix('-').is_some_and(|rest| {
+            !rest.is_empty() && !rest.starts_with('-') && rest.bytes().all(|b| b.is_ascii_digit())
+        }) {
+            index += 1;
+            continue;
+        }
         // A bare long option consumes the next token as its value.
         if LONG_OPTIONS.contains(&token) {
             index = (index + 2).min(tokens.len());
@@ -1169,6 +1177,16 @@ fn git_leading_globals_all_known(args: &[String]) -> bool {
                     return false;
                 }
             }
+            index += 1;
+            continue;
+        }
+        // A single-dash all-numeric token (`-3`) is git's diff-context
+        // shorthand. It cannot point git at code, config, or a directory, and
+        // git itself rejects it as a leading global option, so the catch-all
+        // path may let git print its own usage error instead of prompting.
+        if arg.strip_prefix('-').is_some_and(|rest| {
+            !rest.is_empty() && !rest.starts_with('-') && rest.bytes().all(|b| b.is_ascii_digit())
+        }) {
             index += 1;
             continue;
         }
@@ -1390,14 +1408,19 @@ fn token_matches_pattern_token(token: &str, pattern: &str) -> bool {
 /// True when any argument is an absolute path outside the workspace or uses
 /// parent-directory traversal. Shell commands run with the workspace as cwd, so
 /// these are the arguments that reach outside it.
+/// Write arm only; for a command-aware answer use [`shell_paths_outside`].
 pub fn outside_path_args(config: &Config, args: &[String]) -> Result<bool> {
     let base = std::fs::canonicalize(&config.workspace)?;
-    outside_path_args_in(config, args, &base)
+    outside_path_args_in(config, args, &base, &shell_path_roots(config, false))
 }
 
-fn outside_path_args_in(config: &Config, args: &[String], base_dir: &Path) -> Result<bool> {
+fn outside_path_args_in(
+    config: &Config,
+    args: &[String],
+    base_dir: &Path,
+    roots: &[PathBuf],
+) -> Result<bool> {
     let workspace = std::fs::canonicalize(&config.workspace)?;
-    let roots = shell_arg_access_roots(config);
     for arg in args {
         let path = Path::new(arg);
         if path.is_absolute() {
@@ -1416,7 +1439,7 @@ fn outside_path_args_in(config: &Config, args: &[String], base_dir: &Path) -> Re
                 }
                 canonicalize_lenient(path)
             };
-            if !resolved.starts_with(&workspace) && !under_any_root(&resolved, &roots) {
+            if !resolved.starts_with(&workspace) && !under_any_root(&resolved, roots) {
                 return Ok(true);
             }
         } else if path
@@ -1431,7 +1454,7 @@ fn outside_path_args_in(config: &Config, args: &[String], base_dir: &Path) -> Re
             let candidate = base_dir.join(arg);
             if candidate.exists() {
                 let resolved = std::fs::canonicalize(&candidate)?;
-                if !resolved.starts_with(&workspace) && !under_any_root(&resolved, &roots) {
+                if !resolved.starts_with(&workspace) && !under_any_root(&resolved, roots) {
                     return Ok(true);
                 }
             }
@@ -1940,7 +1963,7 @@ fn subject_behind_launcher(command: &str, args: &[String]) -> Option<(String, Ve
 /// `nohup timeout 5 git push` is judged as `git push`. `None` means the
 /// outermost invocation is not a launcher this file can resolve and must be
 /// judged exactly as written.
-fn resolve_launcher(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
+pub(crate) fn resolve_launcher(command: &str, args: &[String]) -> Option<(String, Vec<String>)> {
     let mut command = command.to_owned();
     let mut args = args.to_vec();
     let mut resolved = false;
@@ -3479,9 +3502,13 @@ fn git_config_is_read_only(args: &[String]) -> bool {
 /// scanned for outside escapes, since `outside_path_args` only inspects argv
 /// entries as written. The harness relies on the unified bash policy for the
 /// `--option path` (space-separated) shape.
-fn arg_paths_outside_in(config: &Config, args: &[String], base_dir: &Path) -> Result<bool> {
+fn arg_paths_outside_in(
+    config: &Config,
+    args: &[String],
+    base_dir: &Path,
+    roots: &[PathBuf],
+) -> Result<bool> {
     let workspace = std::fs::canonicalize(&config.workspace)?;
-    let roots = shell_arg_access_roots(config);
     for arg in args {
         let Some((_, value)) = arg.split_once('=') else {
             continue;
@@ -3502,7 +3529,7 @@ fn arg_paths_outside_in(config: &Config, args: &[String], base_dir: &Path) -> Re
                 }
                 canonicalize_lenient(path)
             };
-            if !resolved.starts_with(&workspace) && !under_any_root(&resolved, &roots) {
+            if !resolved.starts_with(&workspace) && !under_any_root(&resolved, roots) {
                 return Ok(true);
             }
         } else if path
@@ -3514,7 +3541,7 @@ fn arg_paths_outside_in(config: &Config, args: &[String], base_dir: &Path) -> Re
             let candidate = base_dir.join(value);
             if candidate.exists() {
                 let resolved = std::fs::canonicalize(&candidate)?;
-                if !resolved.starts_with(&workspace) && !under_any_root(&resolved, &roots) {
+                if !resolved.starts_with(&workspace) && !under_any_root(&resolved, roots) {
                     return Ok(true);
                 }
             }
@@ -3527,19 +3554,50 @@ fn arg_paths_outside_in(config: &Config, args: &[String], base_dir: &Path) -> Re
 /// positional path argument (`outside_path_args`) or an inline
 /// `--option=path` value (`arg_paths_outside`). Shared by approval
 /// classification and dispatch so the banner and the per-call outside
-/// grant always agree.
-pub(crate) fn shell_paths_outside(config: &Config, args: &[String]) -> Result<bool> {
+/// grant always agree. The `effective_path_args` expansion happens here, so
+/// callers pass the raw argv, not pre-expanded args. Root widening is keyed
+/// on the invocation as written (a launcher never inherits the subject's
+/// widening), while the scan covers both the as-written invocation and the
+/// launcher-resolved subject.
+pub(crate) fn shell_paths_outside(config: &Config, command: &str, args: &[String]) -> Result<bool> {
     let base = std::fs::canonicalize(&config.workspace)?;
-    shell_paths_outside_in(config, args, &base)
+    shell_paths_outside_in(config, command, args, &base)
 }
 
 pub(crate) fn shell_paths_outside_in(
     config: &Config,
+    command: &str,
     args: &[String],
     base_dir: &Path,
 ) -> Result<bool> {
-    Ok(outside_path_args_in(config, args, base_dir)?
-        || arg_paths_outside_in(config, args, base_dir)?)
+    // The widening decision is keyed on the invocation as written: a launcher
+    // (`timeout 5 ls <path>`) is wrapped, so it never inherits the subject's
+    // read-only classification and keeps the narrow write-arm roots. The SCAN
+    // covers both spellings, so a launcher cannot hide a path that only the
+    // subject's `sed`-aware expansion would find (`env sed -i 'w /etc/x' f`).
+    let roots = shell_path_roots(config, shell_roots_may_widen(command, args));
+    if shell_args_outside_in(config, command, args, base_dir, &roots)? {
+        return Ok(true);
+    }
+    match resolve_launcher(command, args) {
+        Some((subject, subject_args)) => {
+            shell_args_outside_in(config, &subject, &subject_args, base_dir, &roots)
+        }
+        None => Ok(false),
+    }
+}
+
+/// The two path scans over one invocation's argv, using an explicit root set.
+fn shell_args_outside_in(
+    config: &Config,
+    command: &str,
+    args: &[String],
+    base_dir: &Path,
+    roots: &[PathBuf],
+) -> Result<bool> {
+    let effective = effective_path_args(command, args);
+    Ok(outside_path_args_in(config, &effective, base_dir, roots)?
+        || arg_paths_outside_in(config, &effective, base_dir, roots)?)
 }
 
 /// Render a custom Command tool's argv through the shared `template::render`
@@ -3601,7 +3659,7 @@ pub fn shell_requires_approval(
     // classify as safe must still surface for approval, even when every
     // argv entry is an outside path and the agent has the standing grant.
     // `cat /outside/file` auto-runs; `some-unknown-tool /outside/file` asks.
-    let outside = shell_paths_outside(config, args)?;
+    let outside = shell_paths_outside(config, command, args)?;
     if outside {
         if !allow_outside_workspace {
             return Ok(true);
@@ -3785,10 +3843,13 @@ fn command_read_status_in(
         );
     }
     let outside = if tool == "shell" {
-        let eff = effective_path_args(command, args);
+        // Judged as written, never as the launcher-resolved subject: a
+        // launcher (`timeout 5 ls <path>`) must not inherit the subject's
+        // classification, or dispatch and the decision table disagree about
+        // which root set applies.
         let mut o = false;
         for bd in base_dirs {
-            if shell_paths_outside_in(config, &eff, bd)? {
+            if shell_paths_outside_in(config, as_written_command, as_written_args, bd)? {
                 o = true;
                 break;
             }
@@ -3883,7 +3944,7 @@ fn command_read_status_in(
         ) && crate::awk_script::scan_awk_args(args).may_execute
         {
             return Ok(CmdDecision::Prompt(
-                "awk can execute commands via system()".to_owned(),
+                "awk options or program cannot be inspected; they may execute commands or write files".to_owned(),
             ));
         } else if matches!(command_name(command).as_str(), "find" | "gfind")
             && !find_args_are_read_only(args)
@@ -4099,10 +4160,9 @@ pub fn assess_wrapped_commands(
             continue;
         }
         validate_shell_command(&seg.command)?;
-        let eff = effective_path_args(&seg.command, &seg.args);
         let mut outside = false;
         for base in &cwd_chain {
-            if shell_paths_outside_in(config, &eff, base)? {
+            if shell_paths_outside_in(config, &seg.command, &seg.args, base)? {
                 outside = true;
                 break;
             }
@@ -5671,11 +5731,7 @@ pub(crate) fn default_access_roots(config: &Config, write: bool) -> Vec<PathBuf>
     }
     if !write {
         // Read + execute only, never writable.
-        for root in ["/usr/bin", "/usr/local/bin", "/usr/share"] {
-            if let Ok(dir) = std::fs::canonicalize(root) {
-                roots.push(dir);
-            }
-        }
+        roots.extend(read_execute_roots());
         if let Ok(dir) = std::fs::canonicalize(&config.config_dir) {
             roots.push(dir);
         }
@@ -5698,18 +5754,106 @@ pub(crate) fn default_access_roots(config: &Config, write: bool) -> Vec<PathBuf>
     roots
 }
 
-/// Roots whose contents a shell command may touch without outside-workspace
-/// approval: the write arm of [`default_access_roots`] — `/tmp`, `/dev`, and
-/// the user's home directory (the mode table marks all three read + write +
-/// execute). The home directory is already canonicalized and included by
-/// `default_access_roots(config, true)`; it is not pushed a second time here
-/// (the old duplicate push was accidental, not load-bearing — the containment
-/// checks below treat a repeated root as a no-op). Reads anywhere under home
-/// are exempt, matching the read tools. Mutating commands (`sed`, `perl`,
-/// `rm`, ...) stay gated by `is_mutating_or_network_command` regardless of
-/// these roots, so widening them only widens reads.
-fn shell_arg_access_roots(config: &Config) -> Vec<PathBuf> {
-    default_access_roots(config, true)
+/// Directories the access model marks read + execute only: `/usr/bin`,
+/// `/usr/local/bin`, `/usr/share`. Canonicalized; roots that do not exist
+/// are skipped. Shared with [`default_access_roots`] so the two cannot drift.
+fn read_execute_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for root in ["/usr/bin", "/usr/local/bin", "/usr/share"] {
+        if let Ok(dir) = std::fs::canonicalize(root) {
+            roots.push(dir);
+        }
+    }
+    roots
+}
+
+/// True when an invocation cannot mutate anything: it is not script-driven,
+/// not a wrapper or launcher, classifier-safe, not a mutating or network
+/// command, has no inline redirect in argv, and is not a credential CLI.
+/// This is the strictest predicate available - a wrong `true` here is what
+/// would let a write run without a prompt.
+pub(crate) fn invocation_is_read_only(command: &str, args: &[String]) -> bool {
+    !shell_command_is_unsafe(command, args)
+}
+
+/// Programs whose operands may reach the read + execute roots without
+/// approval. This is deliberately NOT the `classify_safe_command` auto-run
+/// allowlist: that list is an approval heuristic, not a read-only guarantee
+/// (`sort -T <dir>` spills temporary files into `<dir>`; `git status` can
+/// refresh a repository index; `less` honours `LESSOPEN` and `file -C`
+/// writes a compiled magic file). Only programs that cannot write anywhere
+/// are listed here.
+const WIDEN_READ_ONLY_COMMANDS: [&str; 34] = [
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "nl",
+    "tac",
+    "rev",
+    "cut",
+    "tr",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "fd",
+    "fdfind",
+    "find",
+    "stat",
+    "du",
+    "df",
+    "readlink",
+    "realpath",
+    "cmp",
+    "diff",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "b2sum",
+    "strings",
+    "od",
+    "hexdump",
+    "basename",
+    "dirname",
+];
+
+/// True when the wider (read + execute) root set may be consulted for this
+/// invocation: the program is a bare name with no directory component (every
+/// classifier decision is keyed on the program basename, so `./ls` or
+/// `workspace/bin/ls` is not provably the tool the classifier modelled), the
+/// program is on [`WIDEN_READ_ONLY_COMMANDS`], and the invocation itself
+/// still passes [`invocation_is_read_only`] so a mutating flag set on an
+/// allowlisted program (`find -exec`, an inline redirect) never widens.
+pub(crate) fn shell_roots_may_widen(command: &str, args: &[String]) -> bool {
+    !command.contains('/')
+        && !command.contains('\\')
+        && WIDEN_READ_ONLY_COMMANDS.contains(&command_name(command).as_str())
+        && invocation_is_read_only(command, args)
+}
+
+/// Roots a shell invocation may touch without outside-workspace approval.
+///
+/// `widen == false` is the write arm of [`default_access_roots`]: the
+/// workspace, the home directory, `/tmp`, `/dev`. `widen == true` adds the
+/// read + execute roots so a read of a system binary - or of a symlink that
+/// resolves into one, such as a `.venv/bin/python` pointing at
+/// `/usr/bin/python3.12` - needs no approval. The read-only extras in the
+/// read arm (the config directory, `Config::extra_read_roots`, both Cargo
+/// homes) are deliberately never added: they are not marked read + execute,
+/// and an operator-declared root can be user-writable.
+pub(crate) fn shell_path_roots(config: &Config, widen: bool) -> Vec<PathBuf> {
+    let mut roots = default_access_roots(config, true);
+    if widen {
+        for root in read_execute_roots() {
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    roots
 }
 
 /// Every Cargo home directory, in resolution order: `$CARGO_HOME` when set
@@ -5740,7 +5884,7 @@ pub(crate) fn under_any_root(path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
 }
 
-fn canonicalize_lenient(path: &Path) -> PathBuf {
+pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
     let mut existing = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while !existing.exists() {
@@ -5847,10 +5991,11 @@ fn ensure_command_workspace(config: &Config, cwd: &Path) -> Result<()> {
 
 fn reject_outside_path_args(
     config: &Config,
+    command: &str,
     args: &[String],
     allow_outside_workspace: bool,
 ) -> Result<()> {
-    if allow_outside_workspace || !outside_path_args(config, args)? {
+    if allow_outside_workspace || !shell_paths_outside(config, command, args)? {
         return Ok(());
     }
     bail!("Command argument is outside the configured workspace; approve outside access for this call or grant allow_outside_workspace explicitly");
@@ -6388,11 +6533,7 @@ pub async fn builtin(
             } else {
                 &argv
             };
-            reject_outside_path_args(
-                config,
-                &effective_path_args(command, outer_path_args),
-                allow_outside_workspace,
-            )?;
+            reject_outside_path_args(config, command, outer_path_args, allow_outside_workspace)?;
             check_bash_permissions(config, command, &argv)?;
             // Defense in depth: when the invocation is a parsable
             // `<shell> -c "<script>"`, re-validate every inner simple command
@@ -6407,7 +6548,8 @@ pub async fn builtin(
                         validate_shell_command(&seg.command)?;
                         reject_outside_path_args(
                             config,
-                            &effective_path_args(&seg.command, &seg.args),
+                            &seg.command,
+                            &seg.args,
                             allow_outside_workspace,
                         )?;
                         check_bash_permissions(config, &seg.command, &seg.args)?;
@@ -7540,9 +7682,21 @@ mod tests {
         };
         let sub = std::fs::canonicalize(sub).unwrap();
 
-        assert!(!outside_path_args_in(&config, &["inner.txt".to_string()], &sub).unwrap());
+        assert!(!outside_path_args_in(
+            &config,
+            &["inner.txt".to_string()],
+            &sub,
+            &shell_path_roots(&config, false)
+        )
+        .unwrap());
         assert!(!outside_path_args(&config, &["inner.txt".to_string()]).unwrap());
-        assert!(outside_path_args_in(&config, &["../outside_marker".to_string()], &sub).unwrap());
+        assert!(outside_path_args_in(
+            &config,
+            &["../outside_marker".to_string()],
+            &sub,
+            &shell_path_roots(&config, false)
+        )
+        .unwrap());
     }
 
     #[cfg(unix)]
@@ -12107,7 +12261,7 @@ mod tests {
             ("pip", &["install", "x"]),
             ("pip3", &["install", "x"]),
             ("npm", &["install", "x"]),
-            ("docker", &["ps"]),
+            ("docker", &["run", "alpine"]),
             ("find", &[".", "-exec", "x", ";"]),
             ("find", &[".", "-delete"]),
             ("sudo", &["ls"]),
@@ -12115,9 +12269,9 @@ mod tests {
             ("wget", &["http://x"]),
             ("ssh", &["host"]),
             ("gh", &["pr", "merge", "1"]),
-            ("systemctl", &["status", "x"]),
-            ("launchctl", &["list"]),
-            ("crontab", &["-l"]),
+            ("systemctl", &["restart", "x"]),
+            ("launchctl", &["unload", "x"]),
+            ("crontab", &["-r"]),
             ("brew", &["install", "x"]),
             ("uv", &["pip", "install", "x"]),
             ("go", &["run", "x.go"]),
@@ -12551,6 +12705,8 @@ mod tests {
         for args in [
             &[][..],
             &["status"][..],
+            &["-3"][..],
+            &["-3", "status"][..],
             &["--no-pager", "status"][..],
             &["-C", ".", "status"][..],
             &["-c", "k=v", "status"][..],
@@ -12649,6 +12805,91 @@ mod tests {
             decision(&["-c", "core.pager=x", "status"], true),
             CmdDecision::Prompt(_)
         ));
+    }
+
+    #[test]
+    fn numeric_git_global_flag_runs_without_approval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_dir.path().join("bash-permissions.json"),
+            r#"{"bash":{"*":"allow","git push*":"ask","git push --force*":"deny"}}"#,
+        )
+        .unwrap();
+        let config = Config {
+            workspace: workspace.path().into(),
+            config_dir: config_dir.path().into(),
+            ..Config::default()
+        };
+
+        assert_eq!(
+            command_read_status(&config, "shell", "git", &argv(&["-3"]), true, false).unwrap(),
+            CmdDecision::Run
+        );
+        assert_eq!(
+            command_read_status(
+                &config,
+                "shell",
+                "git",
+                &argv(&["-3", "status"]),
+                true,
+                false
+            )
+            .unwrap(),
+            CmdDecision::Run
+        );
+        assert!(matches!(
+            command_read_status(
+                &config,
+                "shell",
+                "git",
+                &argv(&["--bogus", "status"]),
+                true,
+                false
+            )
+            .unwrap(),
+            CmdDecision::Prompt(_)
+        ));
+        assert!(matches!(
+            command_read_status(&config, "shell", "git", &argv(&["-3"]), false, false).unwrap(),
+            CmdDecision::Deny(_)
+        ));
+        assert_eq!(
+            canonical_bash_subject("git", &argv(&["-3", "push"])),
+            canonical_bash_subject("git", &argv(&["push"]))
+        );
+        assert!(matches!(
+            command_read_status(&config, "shell", "git", &argv(&["-3", "push"]), true, false)
+                .unwrap(),
+            CmdDecision::Prompt(_)
+        ));
+    }
+
+    #[test]
+    fn git_numeric_flag_normalization_never_panics_or_strips_non_flags() {
+        // A multi-byte leading character must never reach a byte-index slice.
+        let _ = canonical_bash_subject("git", &argv(&["café", "status"]));
+        let _ = canonical_bash_subject("git", &argv(&["λ"]));
+
+        // A non-flag token keeps its position, so a rule keyed on it still matches.
+        assert_ne!(
+            canonical_bash_subject("git", &argv(&["v2", "push"])),
+            canonical_bash_subject("git", &argv(&["push"]))
+        );
+        assert_ne!(
+            canonical_bash_subject("git", &argv(&["123", "push"])),
+            canonical_bash_subject("git", &argv(&["push"]))
+        );
+
+        // The intended behaviour survives: a real single-dash numeric flag is dropped.
+        assert_eq!(
+            canonical_bash_subject("git", &argv(&["-3", "push"])),
+            canonical_bash_subject("git", &argv(&["push"]))
+        );
+
+        assert!(git_leading_globals_all_known(&argv(&["-3"])));
+        assert!(git_leading_globals_all_known(&argv(&["café"])));
+        assert!(!git_leading_globals_all_known(&argv(&["--bogus"])));
     }
 
     #[test]
@@ -12937,7 +13178,10 @@ mod tests {
             argv(&["-pi", "-e", "s/a/b/", &path]),
         ] {
             assert!(outside_path_args(&config, &args).unwrap(), "{args:?}");
-            assert!(shell_paths_outside(&config, &args).unwrap(), "{args:?}");
+            assert!(
+                shell_paths_outside(&config, "sed", &args).unwrap(),
+                "{args:?}"
+            );
         }
         for (command, args) in [
             ("sed", argv(&["-i", "s/a/b/", &path])),
@@ -12967,5 +13211,290 @@ mod tests {
             ..Config::default()
         };
         assert!(!read_requires_approval(&config, "/dev/null").unwrap());
+    }
+    #[test]
+    fn invocation_is_read_only_and_bare_name_gate() {
+        let rows: &[(&str, &[&str], bool, bool)] = &[
+            ("ls", &["-la", "/usr/bin"], true, true),
+            ("cat", &["f"], true, true),
+            ("head", &["-n", "5", "f"], true, true),
+            ("grep", &["-rn", "x", "f"], true, true),
+            ("wc", &["-l", "f"], true, true),
+            // `git status` is classifier-safe but can refresh the repository
+            // index, so `git` is not on WIDEN_READ_ONLY_COMMANDS and never widens.
+            ("git", &["status"], true, false),
+            // `sort` is an auto-run safe command, but `-T <dir>` spills temporary
+            // files into `<dir>`: auto-run approval is not a read-only guarantee.
+            ("sort", &["-rn", "f"], true, false),
+            ("sort", &["-T", "/usr/bin", "f"], true, false),
+            ("less", &["/usr/bin/x"], false, false),
+            ("cp", &["a", "b"], false, false),
+            ("mv", &["a", "b"], false, false),
+            ("tee", &["f"], false, false),
+            ("touch", &["f"], false, false),
+            ("mkdir", &["d"], false, false),
+            ("ln", &["-s", "a", "b"], false, false),
+            ("install", &["a", "b"], false, false),
+            ("rsync", &["a", "b"], false, false),
+            ("truncate", &["f"], false, false),
+            ("sed", &["-i", "s/a/b/", "f"], false, false),
+            // sed is conservatively classified as mutating regardless of -n;
+            // the narrower read-only script does not move it into the read arm.
+            ("sed", &["-n", "1p", "f"], false, false),
+            ("perl", &["-pi", "-e", "s/a/b/", "f"], false, false),
+            ("python3", &["-c", "x"], false, false),
+            ("git", &["push"], false, false),
+            ("aws", &["s3", "ls"], false, false),
+            ("bash", &["-c", "ls"], false, false),
+            ("env", &["FOO=1", "ls"], false, false),
+            // The basename classifier still calls these reads read-only, but
+            // their path-shaped program spelling blocks root widening.
+            ("./ls", &["-la"], true, false),
+            ("workspace/bin/ls", &["-la"], true, false),
+            ("/usr/bin/ls", &["-la"], true, false),
+            ("ls", &["-la", "x > /tmp/y"], false, false),
+        ];
+        for (command, raw_args, expected_read_only, expected_widen) in rows {
+            let args = argv(raw_args);
+            let read_only = invocation_is_read_only(command, &args);
+            let may_widen = shell_roots_may_widen(command, &args);
+            assert_eq!(
+                read_only, *expected_read_only,
+                "invocation_is_read_only command={command:?} args={args:?} expected={expected_read_only} actual={read_only}"
+            );
+            assert_eq!(
+                may_widen, *expected_widen,
+                "shell_roots_may_widen command={command:?} args={args:?} expected={expected_widen} actual={may_widen}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_of_read_execute_root_needs_no_approval() {
+        use std::os::unix::fs::symlink;
+
+        let Ok(target) = std::fs::canonicalize("/usr/bin/env") else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = outside_tempdir();
+        let config = Config {
+            workspace: workspace.path().into(),
+            config_dir: workspace.path().into(),
+            ..Config::default()
+        };
+        let link = outside.path().join("env-link");
+        symlink(&target, &link).unwrap();
+        let link_arg = link.to_string_lossy().into_owned();
+        let args = argv(&["-la", &link_arg]);
+        for (label, args) in [
+            ("symlink", args),
+            ("direct", argv(&["-la", target.to_str().unwrap()])),
+        ] {
+            assert!(
+                !shell_paths_outside(&config, "ls", &args).unwrap(),
+                "ls {label} command args={args:?} target={target:?} must stay within read+execute roots"
+            );
+            assert_eq!(
+                command_read_status(&config, "shell", "ls", &args, true, false).unwrap(),
+                CmdDecision::Run,
+                "editor ls {label} args={args:?} target={target:?} must run"
+            );
+            assert_eq!(
+                command_read_status(&config, "shell", "ls", &args, false, false).unwrap(),
+                CmdDecision::Run,
+                "read-only ls {label} args={args:?} target={target:?} must run"
+            );
+            assert!(
+                reject_outside_path_args(&config, "ls", &args, false).is_ok(),
+                "ls {label} args={args:?} target={target:?} must not hard-fail"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_every_root_still_prompts() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = Config {
+            workspace: workspace.path().into(),
+            config_dir: workspace.path().into(),
+            ..Config::default()
+        };
+        let outside = outside_tempdir();
+        let file = outside.path().join("outside.txt");
+        std::fs::write(&file, "outside\n").unwrap();
+        let cases = [
+            ("/etc/hosts".to_owned(), "real outside system file"),
+            (file.to_string_lossy().into_owned(), "outside_tempdir file"),
+        ];
+        for (path, label) in cases {
+            let args = argv(&["-la", &path]);
+            assert!(
+                shell_paths_outside(&config, "ls", &args).unwrap(),
+                "ls {label} path={path:?} args={args:?} must be outside"
+            );
+            assert_eq!(
+                command_read_status(&config, "shell", "ls", &args, true, false).unwrap(),
+                CmdDecision::PromptOutside,
+                "editor ls {label} path={path:?} args={args:?} must prompt"
+            );
+            assert_eq!(
+                command_read_status(&config, "shell", "ls", &args, false, false).unwrap(),
+                CmdDecision::PromptOutside,
+                "read-only ls {label} path={path:?} args={args:?} must prompt"
+            );
+            assert!(
+                reject_outside_path_args(&config, "ls", &args, false).is_err(),
+                "ls {label} path={path:?} args={args:?} must not bypass outside approval"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_into_read_execute_roots_still_prompt() {
+        let Ok(_system_bin) = std::fs::canonicalize("/usr/local/bin") else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let extra_root = outside_tempdir();
+        let existing_target = extra_root.path().join("existing-target.txt");
+        std::fs::write(&existing_target, "existing\n").unwrap();
+        let existing = existing_target.to_string_lossy().into_owned();
+        let config = Config {
+            workspace: workspace.path().into(),
+            config_dir: workspace.path().into(),
+            extra_read_roots: vec![extra_root.path().into()],
+            ..Config::default()
+        };
+        let system_target = "/usr/local/bin/diet_soda_probe_write";
+        let cases: &[(&str, &[&str])] = &[
+            ("cp", &["source", system_target]),
+            ("mv", &["source", system_target]),
+            ("tee", &[system_target]),
+            ("touch", &[system_target]),
+            ("mkdir", &[system_target]),
+            ("ln", &["-s", "source", system_target]),
+            ("install", &["source", system_target]),
+            ("rsync", &["source", system_target]),
+            ("truncate", &["-s", "0", system_target]),
+        ];
+        for (command, raw) in cases {
+            let args = argv(raw);
+            assert!(
+                !shell_roots_may_widen(command, &args),
+                "{command} system-target args={args:?} must not widen roots"
+            );
+            assert!(
+                shell_paths_outside(&config, command, &args).unwrap(),
+                "{command} system-target args={args:?} must be outside"
+            );
+            assert_eq!(
+                command_read_status(&config, "shell", command, &args, true, false).unwrap(),
+                CmdDecision::PromptOutside,
+                "{command} system-target args={args:?} must prompt"
+            );
+            assert!(
+                reject_outside_path_args(&config, command, &args, false).is_err(),
+                "{command} system-target args={args:?} must not bypass approval"
+            );
+
+            let extra_args = match *command {
+                "cp" | "mv" | "install" | "rsync" => argv(&["source", &existing]),
+                "tee" | "touch" | "mkdir" => argv(&[&existing]),
+                "ln" => argv(&["-s", "source", &existing]),
+                "truncate" => argv(&["-s", "0", &existing]),
+                _ => unreachable!("test table only includes write commands"),
+            };
+            assert!(
+                !shell_roots_may_widen(command, &extra_args),
+                "{command} extra-read-target args={extra_args:?} must not widen roots"
+            );
+            assert!(shell_paths_outside(&config, command, &extra_args).unwrap(), "{command} extra-read-target args={extra_args:?} must stay outside shell write roots");
+            assert_eq!(
+                command_read_status(&config, "shell", command, &extra_args, true, false).unwrap(),
+                CmdDecision::PromptOutside,
+                "{command} extra-read-target args={extra_args:?} must prompt"
+            );
+            assert!(
+                reject_outside_path_args(&config, command, &extra_args, false).is_err(),
+                "{command} extra-read-target args={extra_args:?} must not bypass approval"
+            );
+        }
+
+        // The ordinary file-read gate still honors extra_read_roots. Shell
+        // argv has its distinct outside-path gate: extra roots are deliberately
+        // absent from shell_path_roots, so even safe ls/cat paths prompt there.
+        assert!(
+            !read_requires_approval(&config, &existing).unwrap(),
+            "read gate existing extra-read-root path={existing:?} must remain exempt"
+        );
+        for (command, args) in [
+            ("ls", argv(&["-la", &existing])),
+            ("cat", argv(&[&existing])),
+        ] {
+            assert_eq!(command_read_status(&config, "shell", command, &args, true, false).unwrap(), CmdDecision::PromptOutside, "shell read control {command} extra-read-root args={args:?} path={existing:?} follows shell-specific outside roots");
+        }
+    }
+
+    #[test]
+    fn launcher_never_inherits_read_only_widening() {
+        let workspace = tempfile::tempdir().unwrap();
+        let config = Config {
+            workspace: workspace.path().into(),
+            config_dir: workspace.path().into(),
+            ..Config::default()
+        };
+        let args = argv(&["5", "ls", "/usr/bin/env"]);
+        assert!(
+            !shell_roots_may_widen("timeout", &args),
+            "timeout launcher args={args:?} must not inherit ls widening"
+        );
+        assert!(
+            shell_paths_outside(&config, "timeout", &args).unwrap(),
+            "timeout launcher args={args:?} must scan system target without widening"
+        );
+        assert_eq!(
+            command_read_status(&config, "shell", "timeout", &args, true, false).unwrap(),
+            CmdDecision::PromptOutside,
+            "timeout launcher args={args:?} must prompt outside"
+        );
+
+        let args = argv(&["sed", "-i", "w /etc/diet_soda_probe_write", "f"]);
+        assert!(
+            shell_paths_outside(&config, "env", &args).unwrap(),
+            "env subject-only path args={args:?} must be found by launcher subject scan"
+        );
+    }
+
+    #[test]
+    fn outside_gates_agree() {
+        let Ok(target) = std::fs::canonicalize("/usr/bin/env") else {
+            return;
+        };
+        let Ok(_local_bin) = std::fs::canonicalize("/usr/local/bin") else {
+            return;
+        };
+        let workspace = tempfile::tempdir().unwrap();
+        let config = Config {
+            workspace: workspace.path().into(),
+            config_dir: workspace.path().into(),
+            ..Config::default()
+        };
+        let cases = [
+            ("ls", argv(&["-la", target.to_str().unwrap()])),
+            ("ls", argv(&["-la", "/etc/hosts"])),
+            ("cp", argv(&["x", "/usr/local/bin/diet_soda_probe_write"])),
+        ];
+        for (command, args) in cases {
+            let outside = shell_paths_outside(&config, command, &args).unwrap();
+            let prompts_outside = matches!(
+                command_read_status(&config, "shell", command, &args, true, false).unwrap(),
+                CmdDecision::PromptOutside
+            );
+            let hard_error = reject_outside_path_args(&config, command, &args, false).is_err();
+            assert_eq!(outside, prompts_outside, "gate agreement command={command:?} args={args:?} shell_paths_outside={outside} prompt={prompts_outside}");
+            assert_eq!(outside, hard_error, "gate agreement command={command:?} args={args:?} shell_paths_outside={outside} reject_error={hard_error}");
+        }
     }
 }
